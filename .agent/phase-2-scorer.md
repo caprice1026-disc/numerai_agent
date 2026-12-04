@@ -10,7 +10,7 @@
 
 - [x] (2026-12-05) 採点と時間分割の設計文書、採用した公式関数の署名と実装を確認した。
 - [x] (2026-12-05) 固定scorerと異常入力の試験を実装した。
-- [ ] dataset契約、時点整合性とfold manifestを実装する。
+- [ ] 明示時刻に基づくfoldの分割と日付単位の除外理由を実装した。残りはdataset契約、foldの対象キーhashを含む完全なmanifest。
 - [ ] 実データschemaとlabel時刻を確認し、研究側から保護期間へ到達できない実行境界を実証する。
 
 ## 発見
@@ -49,8 +49,12 @@ scorerは外部状態を変更せず同じ入力を何度でも評価できる�
 
 2026-12-05の公式関数の署名は `numerai_corr(predictions, targets, max_filtered_index_ratio=0.2, top_bottom=None)`。合成データについて、並べ替えた候補をキーで整列し公式関数と一致した。欠損行、余分な行、重複、NaN、無限値、無効な日付、定数予測を拒否する試験が通過した。
 
+分割器は合成データでラベルの未公開と期間重複を除外し、同日の別銘柄を同じ評価区間に置いた。日時の正規化後の重複も拒否した。評価targetの欠損は自動除外せずscorerで拒否する。公式の実データから利用可能時刻を導く規則と保護境界は未検証。
+
 ## インターフェースと依存
 
 `evaluation.scorer.score(targets, candidate, baseline, spec_version)` はpandas DataFrameを受け取りJSON互換の辞書を返す。各表は `date`、`numerai_ticker` とそれぞれ `target`、`prediction` を持つ。`numerai-tools==0.4.3` と固定されたnumpy、pandas、scipyを `requirements.lock` から導入する。
 
 変更記録（2026-12-05）: 合成データの検証結果を記録し、scorer部分の進捗を更新した。
+
+変更記録（2026-12-05）: 時点指定の分割器とその制限を追記した。
