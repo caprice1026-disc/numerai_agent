@@ -1,7 +1,17 @@
 """明示されたラベル時刻に基づくwalk-forward分割。"""
 
+import hashlib
+import json
+
 import numpy as np
 import pandas as pd
+
+
+def _key_hash(frame):
+    ordered = frame.sort_values(["date", "numerai_ticker"])
+    keys = [[date.date().isoformat(), ticker] for date, ticker in zip(ordered["date"], ordered["numerai_ticker"])]
+    encoded = json.dumps(keys, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def split_fold(rows, training_cutoff, validation_start, validation_end):
@@ -81,5 +91,9 @@ def split_fold(rows, training_cutoff, validation_start, validation_end):
     return training, validation, {"training_cutoff": cutoff.isoformat(),
                                   "validation_start": start.isoformat(),
                                   "validation_end": end.isoformat(),
+                                  "training_key_sha256": _key_hash(training),
+                                  "validation_key_sha256": _key_hash(validation),
+                                  "training_dates": sorted(training["date"].dt.strftime("%Y-%m-%d").unique().tolist()),
+                                  "validation_dates": sorted(validation["date"].dt.strftime("%Y-%m-%d").unique().tolist()),
                                   "exclusions": exclusions,
                                   "excluded_training_dates": excluded_dates}

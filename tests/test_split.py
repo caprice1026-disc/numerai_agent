@@ -28,6 +28,9 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(manifest["exclusions"]["overlapping_label"], 1)
         self.assertEqual(manifest["excluded_training_dates"][0]["date"], "2020-01-03")
         self.assertEqual(manifest["excluded_training_dates"][0]["reasons"]["unavailable"], 1)
+        self.assertEqual(manifest["training_dates"], ["2020-01-01"])
+        shuffled = self.rows.sample(frac=1, random_state=42)
+        self.assertEqual(self.split(shuffled)[2]["training_key_sha256"], manifest["training_key_sha256"])
 
     def test_rejects_duplicate_after_date_normalization(self):
         extra = self.rows.iloc[[0]].copy()
