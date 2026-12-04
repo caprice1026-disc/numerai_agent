@@ -203,12 +203,14 @@ class Registry:
             if row is None:
                 raise ValueError("unknown attempt")
             if row == ("running", external_job_id):
-                pass
+                started = False
             elif row == ("reserved", external_job_id):
                 self.connection.execute("UPDATE attempts SET status = 'running' WHERE attempt_id = ?", (attempt_id,))
+                started = True
             else:
                 raise ValueError("attempt already started or finished with different information")
             self.connection.execute("COMMIT")
+            return started
         except Exception:
             self.connection.execute("ROLLBACK")
             raise
