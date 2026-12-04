@@ -113,6 +113,6 @@ upload IDを完了証明にせず、受理、validation、割当、対象round�
 
 ## 現時点の完了状況
 
-完了：文書一式、構成図の保存、採用判断と未確定事項の整理、ディレクトリ雛形。Phase 0の設定検証と依存版の記録、Phase 1のSDK toy疎通の一部、Phase 2の固定scorerとPhase 3のLightGBM baselineを合成データで実装・検証した。Phase 4のtrial・状態イベント・artifact参照の初期台帳を実装した。
+実装・試験済み：Phase 0〜5の初期機能と合成データを使う研究ループ、実データでの学習とlive推論の確認。Phase 6〜7はHoldoutと提出状態の台帳、候補とパッケージの実ファイル照合を実装した。Phase 8は合成課題を使う独立Codexセッションで２手順の予備比較を実施した。
 
-未完了：Phase 0の実キャンペーン設定と資源上限の強制、Phase 1のcustom role適用・中断後の外部job管理・使用量・可視範囲の検証、Phase 2の実データ時点規則・保護境界、Phase 3の実データ評価、Phase 4のmemory・attempt・保護境界と、Phase 5以降の実装と実運用検証。個別の進捗は `.agent/` のExecPlanに記録する。
+未完了：過去データの時点整合性の証明、実Holdoutの情報境界と採点・候補の実体の結合、独立review証拠の検証、完全な使用量の把握と予算上限の強制、Numeraiへの実提出とremote状態の追跡、未使用の独立suiteを用いた正式なメタ比較。実データでの試行は性能評価や昇格を証明しない。個別の進捗と制約は `.agent/` のExecPlanに記録する。
