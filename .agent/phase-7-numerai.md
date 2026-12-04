@@ -11,6 +11,7 @@
 - [x] (2026-12-05) 実アカウントでround、モデル枠数、model upload runtimeの一覧応答を読み取り確認した。
 - [ ] 実API schemaに合わせた読み取りadapterと送信要求の台帳を実装した。残りは実upload・遠隔状態判定との接続。
 - [ ] 同一モデル枠・roundの同時要求防止、送信権の同時claim、timeout後の不明状態と遠隔ID照合を合成試験した。残りは実APIのterminal状態の照合。
+- [x] (2026-12-05) APIが示す公式commitのPython 3.13環境を構築し、合成モデルのpickleと公式predict.pyの互換性を検証した。
 - [ ] 凍結・昇格済み候補の推論をホスト条件で検証し、提出とlive監視を行う。
 
 ## 発見
@@ -18,6 +19,10 @@
 NumerAPI 3.1.1の `get_current_round`、`get_models`、`model_upload_docker_images` が認証付き接続で応答した。確認時のroundは1413、アカウントのモデル枠は1件、runtime一覧応答は7要素。remote uploadや提出は行っていない。
 
 GraphQL introspectionで `computePickles` はvalidation・diagnostics・triggerの各状態と割当先を、`submissions` はround番号、selected、受理数・提出数を返せることを確認した。対象モデル枠への読み取りqueryはエラーなしで、既存uploadとsubmissionはいずれも0件だった。`submission_ids()` の返却項目だけではroundや受理状態を確認できない。取得したNumerAPI 3.1.1の `model_upload` はストレージへのPUT応答を明示的に検証せずIDを返す実装のため、その返却のみではupload成功を証明しない。
+
+実APIのruntime一覧ではPython 3.10はv5用、v6向けにはPython 3.11・3.12・3.13等が表示された。公式 `numerai-predict` commit `e782c7dc92f0e7aaf41219f90d3a9d768df6c84b` のPython 3.13要件ではLightGBM 4.5.0、cloudpickle 3.1.2、NumPy 2.2.6、pandas 2.3.3。開発用Python 3.10 / LightGBM 4.7.0 / cloudpickle 3.1.3のモデルを、そのままv6向けpickleとして扱わない。READMEに記載の `ghcr.io/numerai/numerai_predict_py_3_13:stable` はmanifest照会で `manifest unknown` を返した。
+
+実APIの `computePickleDockerImages` はデフォルトのPython 3.13にtag `e782c7d` を返し、ローカルに取得した公式commitと一致した。公式READMEの `stable` tagは見つからなかったが、このcommit tagのmanifestは取得できた。大容量の重複downloadを避け、公式Dockerfileから構築したlocal image `sha256:cd0a387d41f255ac72ade636c3eef2989d53db45ee1f31b1dc319ea6ccf97eab` を使用した。イメージのbase OSは構築時点のものなので、公開済みimage自体と完全に同一であることは未検証。
 
 ## 判断の記録
 
@@ -34,6 +39,8 @@ GraphQL introspectionで `computePickles` はvalidation・diagnostics・trigger�
 ## 作業手順
 
 固定候補のhash、対象model ID、round、送信要求、remote IDと状態を記録する。送信前に同じモデル枠・roundの既存要求とremote状態を照合する。タイムアウトで結果が不明なら新規送信せず、既存remote操作の照合を続ける。upload IDだけで成功を判断せず、validationと割当、対象roundの有効な提出を確認する。成果指標の確定前は未成熟状態を維持する。
+
+`deployment/predict.py` に、固定したLightGBMモデルと順序付き特徴量から入力indexを保持したrank済みの `prediction` 表を返す関数を置く。cloudpickleで保存して公式runtimeと同じPython・ライブラリ版のプロセスで再読込し、欠損列・重複index・無効値の拒否と入力順の維持を合成データで検証する。任意のpickleを正解labelを保持するscorerに読み込ませない。
 
 ## 実行手順
 
@@ -53,6 +60,8 @@ GraphQL introspectionで `computePickles` はvalidation・diagnostics・trigger�
 
 `deployment.numerai.read_model_state` を実アカウントで呼び、round 1413、upload 0件、submission 0件を取得した。外部変更は実行していない。状態値の意味と非空データの実応答は未確認。
 
+公式commitから構築したPython 3.13 containerで合成LightGBMモデルを学習し、`deployment.package.package_model` でhashとPython・LightGBM・cloudpickleの版を検証してpickle化した。ネットワークなし、非root、1 CPU、4GB、入力read-onlyの別containerで公式 `predict.py` にローカル合成featureとbenchmarkを与え、3銘柄のindexに対応した0〜1の予測CSVが生成された。実モデルやNumeraiへの提出は未実施。
+
 `deployment.ledger.DeploymentLedger` はpass済みと記録された候補のみ要求登録を許し、同一モデル枠・roundの同時要求と送信権の重複取得を拒否する。送信結果不明のまま自動再送せず、遠隔IDと観測を後から保存できる。現時点では証拠のOS境界、packageと凍結候補の実体照合、実送信・遠隔terminal判定を実装していないため、この台帳単体を提出許可とみなさない。
 
 ## インターフェースと依存
@@ -64,3 +73,5 @@ GraphQL introspectionで `computePickles` はvalidation・diagnostics・trigger�
 変更記録（2026-12-05）: 状態を推測せずに返す読み取りadapterと空の実応答確認を記録した。
 
 変更記録（2026-12-05）: 送信要求の重複防止とunknown状態の合成試験を記録した。
+
+変更記録（2026-12-05）: APIの実runtime tagと同じ公式commitから作った環境で、合成pickleの公式predict.py実行を検証した。
