@@ -51,7 +51,7 @@ scorerは外部状態を変更せず同じ入力を何度でも評価できる�
 
 分割器は合成データでラベルの未公開と期間重複を除外し、同日の別銘柄を同じ評価区間に置いた。日時の正規化後の重複も拒否した。評価targetの欠損は自動除外せずscorerで拒否する。公式の実データから利用可能時刻を導く規則と保護境界は未検証。
 
-分割結果には学習・検証の日付一覧と各キー集合のSHA-256を追加し、入力行の並びを変えても学習キーのhashが一致することを試験した。ローカルのDocker CLIは存在するがdaemonに接続できず、WSLも利用できないため、コンテナによる保護境界はまだ確認できない。
+分割結果には学習・検証の日付一覧と各キー集合のSHA-256を追加し、入力行の並びを変えても学習キーのhashが一致することを試験した。サンドボックス内のWSL一覧は失敗したが、権限を与えた環境ではDocker用WSLを確認できた。Docker Desktopを起動し、Docker 29.8.2で合成ファイルを使った非root・読み取り専用mount・network noneの試験が成功した。コンテナ内で研究用ファイルは見え、保護ファイルは見えず、外部IPへの接続は失敗した。この試験は学習jobの基本的な隔離の証拠であり、Codexセッション、broker、共有cacheやDiagnosticsを含む全体境界は未確認。
 
 NumerAPIの一覧に `v6.0/features.json`、`v6.0/train.parquet`、`v6.0/validation.parquet` が存在した。取得した特徴量定義のSHA-256は `ee6c00bc9d5cb78aaab986630138512945301a3c588865ad61da5d0dea5ff634`、smallは101列で `feature_country` を含み、allは1040列、`target_jupiter_60` の記述があった。trainのParquet metadataは4,329,443行、22 row groupで、`date` と `numerai_ticker` と `feature_country` はstring、`target_jupiter_60` はfloat、`feature_intelligence_1` はint8だった。target公開時刻はまだ確認していない。
 
@@ -72,3 +72,5 @@ trainの最初のrow groupからキー、Jupiter 60、数値smallの100列を取
 変更記録（2026-12-05）: 実際のデータ一覧と取得した特徴量定義のhashを記録した。
 
 変更記録（2026-12-05）: 学習用部分snapshotの取得と基本契約の検証を記録した。
+
+変更記録（2026-12-05）: Docker Desktopを起動し、合成データによるコンテナ隔離試験の範囲を記録した。
