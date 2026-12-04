@@ -1,9 +1,9 @@
 # Codex role定義
 
-状態：ディレクトリ雛形。実装はこれから。
+状態：Research / Builder / Evaluatorのrole定義を配置済み。SDK toy課題では同名の子スレッド生成を確認したが、定義の実適用は未確認。
 
 Research / Builder / Evaluatorのnative subagent定義を置く予定。Reviewerは別の新規セッションで起動する。
 
-採用runtimeで疎通を確認してからrole TOMLを作る。ここにはREADMEのみを置き、動作確認前の設定を自動で読み込ませない。
+Reviewerは別の新規セッションで起動する。role定義は権限境界の代替にはならない。
 
 [設計文書](../../docs/codex-runtime.md)を参照。

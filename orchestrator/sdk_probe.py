@@ -1,0 +1,101 @@
+"""Codex SDKの子スレッドと独立Reviewerをtoy課題で検証する。"""
+
+import json
+from pathlib import Path
+import time
+import uuid
+
+from openai_codex import Codex, CodexConfig, Sandbox
+
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"result": {"type": "integer"}},
+    "required": ["result"],
+    "additionalProperties": False,
+}
+
+
+def main():
+    root = str(Path.cwd())
+    output = Path("runs") / f"sdk-probe-{uuid.uuid4().hex}.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    report = {"started_at": time.time(), "status": "running", "usage_scope": "parent only; child usage unverified"}
+
+    def save():
+        output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    save()
+    try:
+        run_probe(root, report, save)
+        report["status"] = "completed"
+    except Exception as exc:
+        report["status"] = "failed"
+        report["error"] = str(exc)
+        raise
+    finally:
+        save()
+        print(f"Report written to {output}")
+
+
+def run_probe(root, report, save):
+    with Codex(CodexConfig(cwd=root, config_overrides=("mcp_servers.numerai.enabled=false",))) as codex:
+        parent = codex.thread_start(cwd=root, sandbox=Sandbox.read_only)
+        report["parent_thread_id"] = parent.id
+        save()
+        result = parent.run(
+            "Use the configured custom agent types researcher, builder and evaluator to "
+            "start three actual native subagents, one of each type, named researcher, builder "
+            "and evaluator respectively. Ask researcher to suggest a simple arithmetic "
+            "test, builder to calculate 2+3, evaluator to check the result is 5. "
+            "Wait for all three and return the checked integer in the required JSON schema. "
+            "Do not access files or network.",
+            output_schema=SCHEMA,
+        )
+        report["parent_status"] = result.status.value
+        report["parent_response"] = result.final_response
+        report["parent_usage"] = result.usage.model_dump(mode="json") if result.usage else None
+        report["items"] = [item.model_dump(mode="json", by_alias=True) for item in result.items]
+        save()
+        validate_result(result.status.value, result.final_response)
+        started = {
+            item["agentPath"].rsplit("/", 1)[-1]: item["agentThreadId"]
+            for item in report["items"]
+            if item.get("type") == "subAgentActivity" and item.get("kind") == "started"
+        }
+        completed = {
+            item["agentThreadId"] for item in report["items"]
+            if item.get("type") == "subAgentActivity" and item.get("kind") == "completed"
+        }
+        if set(started) != {"researcher", "builder", "evaluator"} or len(set(started.values())) != 3:
+            raise ValueError("expected three distinct role threads")
+        if not set(started.values()).issubset(completed):
+            raise ValueError("not all role threads completed")
+        report["role_threads"] = started
+        reviewer = codex.thread_start(cwd=root, sandbox=Sandbox.read_only)
+        report["reviewer_thread_id"] = reviewer.id
+        save()
+        if reviewer.id == parent.id or reviewer.id in started.values():
+            raise ValueError("reviewer is not a distinct thread")
+        review = reviewer.run(
+            "Independently check 2 + 3 and return the result in the required JSON schema. "
+            "Do not access files or network.",
+            output_schema=SCHEMA,
+        )
+        report["reviewer_status"] = review.status.value
+        report["reviewer_response"] = review.final_response
+        report["reviewer_usage"] = review.usage.model_dump(mode="json") if review.usage else None
+        save()
+        validate_result(review.status.value, review.final_response)
+
+
+def validate_result(status, response):
+    if status != "completed" or response is None:
+        raise ValueError("turn did not complete with a response")
+    result = json.loads(response)
+    if not isinstance(result, dict) or set(result) != {"result"} or type(result["result"]) is not int or result["result"] != 5:
+        raise ValueError("unexpected toy result")
+
+
+if __name__ == "__main__":
+    main()
