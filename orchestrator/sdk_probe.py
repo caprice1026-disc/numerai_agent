@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import threading
 import time
 import uuid
 
@@ -14,6 +15,33 @@ SCHEMA = {
     "required": ["result"],
     "additionalProperties": False,
 }
+
+
+def run_turn(thread, prompt, timeout_seconds=120):
+    """期限時にturnの中断を要求し、返却状態を確認する。"""
+    handle = thread.turn(prompt, output_schema=SCHEMA)
+    timed_out = threading.Event()
+    interrupt_errors = []
+
+    def interrupt():
+        timed_out.set()
+        try:
+            handle.interrupt()
+        except Exception as exc:
+            interrupt_errors.append(str(exc))
+
+    timer = threading.Timer(timeout_seconds, interrupt)
+    timer.daemon = True
+    timer.start()
+    try:
+        result = handle.run()
+    finally:
+        timer.cancel()
+        timer.join(timeout=5)
+    if timed_out.is_set():
+        detail = f": {interrupt_errors[0]}" if interrupt_errors else ""
+        raise TimeoutError(f"turn exceeded deadline{detail}")
+    return result
 
 
 def main():
@@ -43,14 +71,13 @@ def run_probe(root, report, save):
         parent = codex.thread_start(cwd=root, sandbox=Sandbox.read_only)
         report["parent_thread_id"] = parent.id
         save()
-        result = parent.run(
+        result = run_turn(parent,
             "Use the configured custom agent types researcher, builder and evaluator to "
             "start three actual native subagents, one of each type, named researcher, builder "
             "and evaluator respectively. Ask researcher to suggest a simple arithmetic "
             "test, builder to calculate 2+3, evaluator to check the result is 5. "
             "Wait for all three and return the checked integer in the required JSON schema. "
             "Do not access files or network.",
-            output_schema=SCHEMA,
         )
         report["parent_status"] = result.status.value
         report["parent_response"] = result.final_response
@@ -77,10 +104,9 @@ def run_probe(root, report, save):
         save()
         if reviewer.id == parent.id or reviewer.id in started.values():
             raise ValueError("reviewer is not a distinct thread")
-        review = reviewer.run(
+        review = run_turn(reviewer,
             "Independently check 2 + 3 and return the result in the required JSON schema. "
             "Do not access files or network.",
-            output_schema=SCHEMA,
         )
         report["reviewer_status"] = review.status.value
         report["reviewer_response"] = review.final_response

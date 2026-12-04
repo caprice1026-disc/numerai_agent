@@ -35,7 +35,7 @@
 
 ## 実行手順
 
-リポジトリ直下で `.venv/Scripts/python.exe -m unittest discover -s tests` を実行する。実SDKのtoy課題は `.venv/Scripts/python.exe -m orchestrator.sdk_probe` で実行し、親子IDと結果をGit管理外の `runs/` に記録する。入力に秘密や実データを含めない。現在このprobeに期限強制はなく、実行の監視が必要。
+リポジトリ直下で `.venv/Scripts/python.exe -m unittest discover -s tests` を実行する。実SDKのtoy課題は `.venv/Scripts/python.exe -m orchestrator.sdk_probe` で実行し、親子IDと結果をGit管理外の `runs/` に記録する。入力に秘密や実データを含めない。各turnは120秒で中断を要求するが、SDKや外部processが中断に応答しない場合の強制停止は未実装で、実行の監視が必要。
 
 ## 検証と受入
 
@@ -51,6 +51,8 @@ SDK 0.174.0の単一threadは `completed` と `OK` を返した。toy課題は3�
 
 別途、開始直後の `interrupt()` は `no active turn` を返した。1秒待ってからの要求は正常に返り、turnの終端状態は `interrupted`、usageは未観測だった。外部jobが停止した証拠ではない。
 
+期限付きのtoy probeを実SDKで再実行し、3子の開始・完了とReviewerを含めて正常終了した。模擬handleの自動試験では期限到達時に `interrupt` が呼ばれることを確認した。
+
 SDKのthread readで3つの子の `agent_role` がそれぞれ `researcher`、`builder`、`evaluator`、`parent_thread_id` がすべて親のIDと一致することを確認した。roleファイル内の指示文が実際に読み込まれたことは未確認。
 
 ## インターフェースと依存
@@ -62,3 +64,5 @@ SDKのthread readで3つの子の `agent_role` がそれぞれ `researcher`、`b
 変更記録（2026-12-05）: turn中断の実測結果と未観測usageを追記した。
 
 変更記録（2026-12-05）: 保存された子スレッドのroleと親IDの照合結果を追記した。
+
+変更記録（2026-12-05）: toy probeのturn期限と中断要求を追加した。強制停止とは区別する。
