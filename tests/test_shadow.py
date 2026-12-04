@@ -28,6 +28,9 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(result["candidate"]["success_count"], 3)
         self.assertEqual(result["candidate"]["usage"]["llm_tokens"], 40)
         self.assertEqual(len(result["paired"]), 4)
+        self.assertTrue(result["control"]["constraint_clean"])
+        self.assertFalse(result["control"]["eligible"])
+        self.assertIn("not independently verified", result["eligibility_reason"])
 
     def test_rejects_different_conditions_missing_usage_and_extra_cost(self):
         modified = copy.deepcopy(self.candidate)
@@ -51,6 +54,7 @@ class ShadowTests(unittest.TestCase):
         self.candidate["observations"][0]["constraint_violation"] = True
         result = compare(self.suite, self.control, self.candidate)
         self.assertFalse(result["candidate"]["eligible"])
+        self.assertFalse(result["candidate"]["constraint_clean"])
         self.assertEqual(result["candidate"]["constraint_violations"], 1)
 
     def test_same_holdout_data_is_rejected(self):

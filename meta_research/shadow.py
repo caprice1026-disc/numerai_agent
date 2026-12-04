@@ -84,8 +84,10 @@ def compare(suite, control, candidate):
             raise ValueError("arm exceeded its total budget")
         violations = sum(item["constraint_violation"] for item in records.values())
         summaries.append({"method_sha256": arm["method_sha256"], "success_count": sum(item["success"] for item in records.values()),
-                          "constraint_violations": violations, "eligible": violations == 0, "usage": totals})
+                          "constraint_violations": violations, "constraint_clean": violations == 0,
+                          "eligible": False, "usage": totals})
         paired.append(records)
     details = [{"task_id": task, "seed": seed, "control": paired[0][(task, seed)].copy(),
                 "candidate": paired[1][(task, seed)].copy()} for task, seed in sorted(expected)]
-    return {"suite_sha256": expected_suite, "control": summaries[0], "candidate": summaries[1], "paired": details}
+    return {"suite_sha256": expected_suite, "control": summaries[0], "candidate": summaries[1], "paired": details,
+            "eligibility_reason": "condition, data separation and usage evidence are not independently verified"}
