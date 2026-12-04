@@ -7,6 +7,7 @@ import time
 import uuid
 
 from openai_codex import Codex, CodexConfig, Sandbox
+from openai_codex.generated.v2_all import ListMcpServerStatusResponse
 
 
 SCHEMA = {
@@ -15,6 +16,37 @@ SCHEMA = {
     "required": ["result"],
     "additionalProperties": False,
 }
+
+RESTRICTED_CONFIG = (
+    "features.apps=false", "features.plugins=false", "features.browser_use=false",
+    "features.computer_use=false", "features.code_mode_host=false",
+    "mcp_servers.numerai.enabled=false", "mcp_servers.node_repl.command=disabled",
+    "mcp_servers.node_repl.enabled=false", "web_search=disabled",
+)
+
+
+def verify_mcp_scope(codex, thread):
+    """SDKの実inventoryを確認し、MCPが有効なら実行を拒否する。"""
+    cursor = None
+    seen_cursors = set()
+    observed = []
+    while True:
+        params = {"threadId": thread.id}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = codex._client.request("mcpServerStatus/list", params, response_model=ListMcpServerStatusResponse)
+        for server in response.data:
+            status = server.runtime_status.value if server.runtime_status is not None else None
+            observed.append({"name": server.name, "status": status, "tools": len(server.tools),
+                             "resources": len(server.resources), "templates": len(server.resource_templates)})
+            if status != "disabled" or server.tools or server.resources or server.resource_templates or server.tools_error:
+                raise RuntimeError(f"MCP server is not fully disabled: {server.name}")
+        cursor = response.next_cursor
+        if cursor is None:
+            return observed
+        if cursor in seen_cursors:
+            raise RuntimeError("MCP server status pagination repeated a cursor")
+        seen_cursors.add(cursor)
 
 
 def run_turn(thread, prompt, timeout_seconds=120):
@@ -67,9 +99,10 @@ def main():
 
 
 def run_probe(root, report, save):
-    with Codex(CodexConfig(cwd=root, config_overrides=("mcp_servers.numerai.enabled=false",))) as codex:
+    with Codex(CodexConfig(cwd=root, config_overrides=RESTRICTED_CONFIG)) as codex:
         parent = codex.thread_start(cwd=root, sandbox=Sandbox.read_only)
         report["parent_thread_id"] = parent.id
+        report["parent_mcp"] = verify_mcp_scope(codex, parent)
         save()
         result = run_turn(parent,
             "Use the configured custom agent types researcher, builder and evaluator to "
@@ -101,6 +134,7 @@ def run_probe(root, report, save):
         report["role_threads"] = started
         reviewer = codex.thread_start(cwd=root, sandbox=Sandbox.read_only)
         report["reviewer_thread_id"] = reviewer.id
+        report["reviewer_mcp"] = verify_mcp_scope(codex, reviewer)
         save()
         if reviewer.id == parent.id or reviewer.id in started.values():
             raise ValueError("reviewer is not a distinct thread")

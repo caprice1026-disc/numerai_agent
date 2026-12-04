@@ -55,9 +55,11 @@ SDK 0.174.0の単一threadは `completed` と `OK` を返した。toy課題は3�
 
 SDKのthread readで3つの子の `agent_role` がそれぞれ `researcher`、`builder`、`evaluator`、`parent_thread_id` がすべて親のIDと一致することを確認した。roleファイル内の指示文が実際に読み込まれたことは未確認。
 
+SDK toyの親とReviewerに対し、apps、plugins、browser、computer use、code modeとweb検索を無効化し、MCP一覧の全ページでサーバーがdisabledかつ公開tool等が空であることを確認した。設定しない場合は多数のアプリ連携が見えたため、検証に失敗した場合はturnを開始しない。これはMCPの可視性の確認であり、共有filesystemやshell、ネットワークの権限を隔離した証拠ではない。
+
 ## インターフェースと依存
 
-`openai-codex==0.174.0` と同梱runtimeを使う。`orchestrator.sdk_probe` は各実行に異なるIDを付けてスレッドID、観測イベント、usage、結果を保存する。SDK実行時に秘密情報を成果物へ出力しない。
+`openai-codex==0.174.0` と同梱runtimeを使う。MCP一覧検査は固定版SDKの内部clientを利用するため、SDK更新時には互換性を再確認する。`orchestrator.sdk_probe` は各実行に異なるIDを付けてスレッドID、観測イベント、usage、結果を保存する。SDK実行時に秘密情報を成果物へ出力しない。
 
 変更記録（2026-12-05）: 実際のイベント形式と未検証の条件を記録し、実行コマンドを追記した。
 

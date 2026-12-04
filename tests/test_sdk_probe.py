@@ -1,10 +1,35 @@
 import unittest
 import threading
+from types import SimpleNamespace
 
-from orchestrator.sdk_probe import run_turn, validate_result
+from orchestrator.sdk_probe import run_turn, validate_result, verify_mcp_scope
 
 
 class ProbeResultTests(unittest.TestCase):
+    def test_mcp_scope_checks_all_pages_and_rejects_active_or_broken_servers(self):
+        def server(status="disabled", tools=(), error=None):
+            return SimpleNamespace(name="test", runtime_status=SimpleNamespace(value=status),
+                                   tools=tools, resources=[], resource_templates=[], tools_error=error)
+
+        class Client:
+            def __init__(self, pages):
+                self.pages = iter(pages)
+
+            def request(self, method, params, response_model):
+                return next(self.pages)
+
+        def check(pages):
+            codex = SimpleNamespace(_client=Client(pages))
+            return verify_mcp_scope(codex, SimpleNamespace(id="thread"))
+
+        page = lambda servers, cursor=None: SimpleNamespace(data=servers, next_cursor=cursor)
+        self.assertEqual(len(check([page([server()], "next"), page([server()])])), 2)
+        for bad in (server(status="connected"), server(tools=["tool"]), server(error="failed")):
+            with self.subTest(server=bad), self.assertRaises(RuntimeError):
+                check([page([server()], "next"), page([bad])])
+        with self.assertRaises(RuntimeError):
+            check([page([], "same"), page([], "same")])
+
     def test_accepts_expected_result(self):
         validate_result("completed", '{"result":5}')
 
