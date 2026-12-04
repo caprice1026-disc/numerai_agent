@@ -55,6 +55,8 @@ Codexの3役と新規Reviewerも接続する合成試験は `python -m orchestra
 
 この試験は各SDK段階の後に親子threadのtoken使用量の観測下限を照合し、予約を超えたら後続を止める。完了した試行の再照合は `python -m orchestrator.thread_usage <出力先>` で行える。SDK記録の欠落や段階内の超過は防げず、token数は料金ではない。[照合の条件と制限](.agent/thread-usage.md)を参照。
 
+SDKの各sessionには開発中の `rollout_budget` も補助的に設定する。cached入力を含む総token数や料金の厳密な上限ではなく、response後の判定と再起動時のリセットがある。[実測と制限](.agent/native-rollout-budget.md)を参照。
+
 固定した実train部分とround 1413のlive特徴量で、Docker内の学習・公式推論・予測キーの照合を行う技術試験もある。入力snapshotとimageの条件、再現方法、未完了の境界は [.agent/real-live-baseline.md](.agent/real-live-baseline.md) を参照。提出や成績評価は行わない。
 
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。

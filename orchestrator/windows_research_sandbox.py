@@ -128,21 +128,45 @@ def verify_staged(workspace, manifest):
         raise ValueError("workspace is missing an approved file")
 
 
-def _overrides(workspace):
+def native_budget_config(limit):
+    if type(limit) is not int or not 2 <= limit <= 1000000:
+        raise ValueError("native rollout limit must be an integer from 2 to 1000000")
+    return {"enabled": True, "limit_tokens": limit, "reminder_at_remaining_tokens": [limit // 2],
+            "sampling_token_weight": 1.0, "prefill_token_weight": 1.0}
+
+
+def _verify_native_budget(codex, workspace, limit):
+    result = codex._client._request_raw("config/read", {"cwd": str(workspace), "includeLayers": False})
+    try:
+        actual = result["config"]["features"]["rollout_budget"]
+    except (KeyError, TypeError) as exc:
+        raise RuntimeError("native rollout budget configuration is unavailable") from exc
+    if actual != native_budget_config(limit):
+        raise RuntimeError("native rollout budget configuration does not match")
+
+
+def _overrides(workspace, native_limit=None):
     python_dir = Path(sys._base_executable).resolve().parent
     filesystem = json.dumps({":root": "deny", ":minimal": "read", python_dir.as_posix(): "read",
                              workspace.as_posix(): "write"}, ensure_ascii=False).replace(": ", " = ")
-    return (*RESTRICTED_CONFIG, 'windows.sandbox="mxc"', 'default_permissions="research"',
+    result = (*RESTRICTED_CONFIG, 'windows.sandbox="mxc"', 'default_permissions="research"',
             'permissions.research.filesystem=' + filesystem, 'permissions.research.network.enabled=false',
             'project_doc_max_bytes=0', 'features.shell_tool=true', 'features.code_mode_host=true',
             'features.view_image=false', 'features.skill_search=false', 'features.memories=false', 'features.hooks=false',
             'features.browser_use_external=false', 'features.in_app_browser=false',
             'shell_environment_policy.inherit="none"',
             'shell_environment_policy.set.SYSTEMROOT=' + json.dumps(os.environ["SYSTEMROOT"]))
+    if native_limit is not None:
+        config = native_budget_config(native_limit)
+        inline = (f'features.rollout_budget={{enabled=true,limit_tokens={config["limit_tokens"]},'
+                  f'reminder_at_remaining_tokens=[{config["reminder_at_remaining_tokens"][0]}],'
+                  'sampling_token_weight=1.0,prefill_token_weight=1.0}')
+        result += (inline,)
+    return result
 
 
 @contextmanager
-def resume_synthetic_test_session(workspace, manifest, thread_id=None):
+def resume_synthetic_test_session(workspace, manifest, thread_id=None, *, native_limit=None):
     """保存済みworkspaceを検査してSDK sessionを開く。実Holdoutには未承認。"""
     if os.name != "nt":
         raise RuntimeError("this experimental boundary requires Windows MXC")
@@ -165,9 +189,11 @@ def resume_synthetic_test_session(workspace, manifest, thread_id=None):
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     try:
-        config = CodexConfig(cwd=str(workspace), config_overrides=_overrides(workspace),
+        config = CodexConfig(cwd=str(workspace), config_overrides=_overrides(workspace, native_limit),
                              env={"NUMERAI_SANDBOX_CANARY": "synthetic only"})
         with Codex(config) as codex:
+            if native_limit is not None:
+                _verify_native_budget(codex, workspace, native_limit)
             thread = (codex.thread_resume(thread_id, cwd=str(workspace), approval_mode=ApprovalMode.deny_all)
                       if thread_id else codex.thread_start(cwd=str(workspace), approval_mode=ApprovalMode.deny_all))
             if thread_id and thread.id != thread_id:
@@ -192,8 +218,8 @@ def resume_synthetic_test_session(workspace, manifest, thread_id=None):
 
 
 @contextmanager
-def synthetic_test_session(parent, files):
+def synthetic_test_session(parent, files, *, native_limit=None):
     """新規workspaceと合成canary検査済みSDK sessionを返す。"""
     workspace, manifest = stage(parent, files)
-    with resume_synthetic_test_session(workspace, manifest) as session:
+    with resume_synthetic_test_session(workspace, manifest, native_limit=native_limit) as session:
         yield session

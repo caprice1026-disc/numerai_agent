@@ -8,7 +8,6 @@ import stat
 import tempfile
 
 import pandas as pd
-from openai_codex import ApprovalMode
 
 from evaluation.scorer import score
 from evaluation.split import split_fold
@@ -17,7 +16,7 @@ from orchestrator.budget import Budget
 from orchestrator.builder_candidate import validate_candidate
 from orchestrator.container_runner import execute
 from orchestrator.isolated_toy import _put
-from orchestrator.sdk_probe import run_turn, verify_mcp_scope, verify_thread_identity
+from orchestrator.sdk_probe import run_turn, verify_thread_identity
 from orchestrator.toy_campaign import _synthetic
 from orchestrator.thread_usage import observe_stages
 from orchestrator.windows_research_sandbox import resume_synthetic_test_session, synthetic_test_session, verify_staged
@@ -27,6 +26,8 @@ from registry.store import Registry
 
 ROOT = Path(__file__).resolve().parent.parent
 TRIAL = "builder-synthetic-v1"
+LLM_BUDGET = 500000
+NATIVE_STAGE_LIMIT = 100000
 ARTIFACTS = ("builder-source", "builder-baseline-model", "builder-candidate-model",
              "builder-baseline-predictions", "builder-candidate-predictions", "builder-metrics")
 PLAN_SCHEMA = {"type": "object", "properties": {"hypothesis": {"type": "string"}, "filename": {"type": "string"},
@@ -78,7 +79,7 @@ def _request_hash(prompt, schema, roles):
     return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _sdk_stage(registry, codex, thread, name, prompt, schema, roles):
+def _sdk_stage(registry, codex, thread, name, prompt, schema, roles, native_limit=None):
     digest = _request_hash(prompt, schema, roles)
     prior = _attempt(registry, name)
     if prior is not None:
@@ -89,11 +90,12 @@ def _sdk_stage(registry, codex, thread, name, prompt, schema, roles):
     result = run_turn(thread, prompt, output_schema=schema)
     record = _sdk_result(codex, thread, result, schema, roles)
     record["request_sha256"] = digest
+    record["native_limit"] = native_limit
     registry.finish_attempt(name, "succeeded", record)
     return record
 
 
-def _build(registry, root):
+def _build(registry, root, native_limit):
     prior = _attempt(registry, "build")
     if prior is not None:
         if prior["status"] != "succeeded" or not registry.verify_artifact("builder-source"):
@@ -103,7 +105,7 @@ def _build(registry, root):
     workspaces.mkdir(exist_ok=True)
     files = {f".codex/agents/{role}.toml": (ROOT / f".codex/agents/{role}.toml").read_bytes()
              for role in ("researcher", "builder", "evaluator")}
-    with synthetic_test_session(workspaces, files) as (codex, thread, workspace, manifest):
+    with synthetic_test_session(workspaces, files, native_limit=native_limit) as (codex, thread, workspace, manifest):
         _begin(registry, "build", thread.id)
         result = run_turn(thread, PLAN_PROMPT, output_schema=PLAN_SCHEMA)
         record = _sdk_result(codex, thread, result, PLAN_SCHEMA, {"researcher", "builder"})
@@ -125,7 +127,7 @@ def _build(registry, root):
         if artifact["sha256"] != frozen_manifest["candidate.py"]:
             raise ValueError("Builder output changed while freezing")
         registry.register_artifact("builder-source", TRIAL, "source", artifact["path"], "research")
-        record.update({"workspace": str(workspace), "manifest": frozen_manifest, "settings": settings,
+        record.update({"workspace": str(workspace), "manifest": frozen_manifest, "settings": settings, "native_limit": native_limit,
                        "source_sha256": artifact["sha256"], "request_sha256": _request_hash(PLAN_PROMPT, PLAN_SCHEMA, {"researcher", "builder"})})
         registry.finish_attempt("build", "succeeded", record)
         return record
@@ -164,13 +166,21 @@ def _observe_budget(registry, stages):
     return observed
 
 
+def _next_native_limit(registry, observed_tokens):
+    remaining = LLM_BUDGET - observed_tokens
+    if remaining < 2:
+        registry.transition(TRIAL, "builder-budget-no-capacity", "failed", {"observed_tokens": observed_tokens})
+        raise RuntimeError("insufficient observed LLM budget for another stage")
+    return min(NATIVE_STAGE_LIMIT, remaining)
+
+
 def run(directory, image_id):
     root = Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=True)
     registry = Registry(root / "registry.sqlite")
     try:
         budget = Budget(registry)
-        budget.configure(TRIAL, {"jobs": 2, "wall_seconds": 240, "llm_tokens": 500000})
+        budget.configure(TRIAL, {"jobs": 2, "wall_seconds": 240, "llm_tokens": LLM_BUDGET})
         registry.register_trial(TRIAL, {"synthetic": True, "image": image_id, "code_sha256": _code_hash()})
         state = registry.get_trial(TRIAL)["state"]
         if state == "succeeded":
@@ -183,10 +193,10 @@ def run(directory, image_id):
                     "review": registry.get_attempt("review")["result"]["response"]}
         if state not in ("planned", "running"):
             raise RuntimeError(f"trial cannot be restarted: {state}")
-        budget.reserve(TRIAL, "builder-budget", {"jobs": 2, "wall_seconds": 240, "llm_tokens": 500000})
+        budget.reserve(TRIAL, "builder-budget", {"jobs": 2, "wall_seconds": 240, "llm_tokens": LLM_BUDGET})
         if state == "planned":
             registry.transition(TRIAL, "builder-started", "running", {})
-        build = _build(registry, root)
+        build = _build(registry, root, min(NATIVE_STAGE_LIMIT, LLM_BUDGET))
         existing_stages = [build]
         missing = False
         for name in ("analysis", "review"):
@@ -197,7 +207,9 @@ def run(directory, image_id):
                 raise RuntimeError(f"SDK stage {name} is unresolved; no automatic retry")
             else:
                 existing_stages.append(attempt["result"])
-        _observe_budget(registry, existing_stages)
+        observation = _observe_budget(registry, existing_stages)
+        if len(existing_stages) < 3:
+            _next_native_limit(registry, observation["observed_tokens"])
         source = Path(registry.get_artifact("builder-source")["path"]).read_bytes()
         if hashlib.sha256(source).hexdigest() != build["source_sha256"] or validate_candidate(source) != build["settings"]:
             raise ValueError("frozen candidate does not match the Builder record")
@@ -235,26 +247,32 @@ def run(directory, image_id):
         review_prompt = ("Independently inspect this synthetic metrics JSON without prior conversation. Compare "
                          "mean_difference with zero: positive is better, negative is worse, zero is equal. Return "
                          "comparison and a short comment noting limitations. Do not access other files or network. Evidence: " + evidence)
-        if _attempt(registry, "analysis") is None or _attempt(registry, "review") is None:
-            with resume_synthetic_test_session(build["workspace"], build["manifest"], build["thread_id"]) as (codex, thread, _, _):
-                analysis = _sdk_stage(registry, codex, thread, "analysis", analysis_prompt, REPORT_SCHEMA, {"evaluator"})
-                if analysis["response"]["comparison"] != _comparison(metrics):
-                    raise ValueError("analysis disagrees with fixed metrics")
-                _observe_budget(registry, [build, analysis])
-                prior_review = _attempt(registry, "review")
-                if prior_review is not None and prior_review["status"] != "succeeded":
-                    raise RuntimeError("review is unresolved; no automatic retry")
-                reviewer = codex.thread_start(cwd=build["workspace"], approval_mode=ApprovalMode.deny_all)
-                verify_mcp_scope(codex, reviewer)
+        analysis_attempt = _attempt(registry, "analysis")
+        if analysis_attempt is None:
+            native_limit = _next_native_limit(registry, observation["observed_tokens"])
+            with resume_synthetic_test_session(build["workspace"], build["manifest"], build["thread_id"],
+                                               native_limit=native_limit) as (codex, thread, _, _):
+                analysis = _sdk_stage(registry, codex, thread, "analysis", analysis_prompt, REPORT_SCHEMA,
+                                      {"evaluator"}, native_limit=native_limit)
+        else:
+            analysis = analysis_attempt["result"]
+            if analysis is None or analysis.get("request_sha256") != _request_hash(analysis_prompt, REPORT_SCHEMA, {"evaluator"}):
+                raise RuntimeError("analysis is unresolved or request changed")
+        if analysis["response"]["comparison"] != _comparison(metrics):
+            raise ValueError("analysis disagrees with fixed metrics")
+        observation = _observe_budget(registry, [build, analysis])
+        review_attempt = _attempt(registry, "review")
+        if review_attempt is None:
+            native_limit = _next_native_limit(registry, observation["observed_tokens"])
+            with resume_synthetic_test_session(build["workspace"], build["manifest"], native_limit=native_limit) as (codex, reviewer, _, _):
                 used = {build["thread_id"]} | {x["thread_id"] for x in build["roles"].values()} | {x["thread_id"] for x in analysis["roles"].values()}
                 if reviewer.id in used:
                     raise ValueError("reviewer is not a distinct thread")
-                review = _sdk_stage(registry, codex, reviewer, "review", review_prompt, REPORT_SCHEMA, set())
+                review = _sdk_stage(registry, codex, reviewer, "review", review_prompt, REPORT_SCHEMA, set(), native_limit=native_limit)
         else:
-            analysis, review = (registry.get_attempt(name)["result"] for name in ("analysis", "review"))
-            if (analysis is None or review is None or analysis.get("request_sha256") != _request_hash(analysis_prompt, REPORT_SCHEMA, {"evaluator"})
-                    or review.get("request_sha256") != _request_hash(review_prompt, REPORT_SCHEMA, set())):
-                raise RuntimeError("SDK result is unresolved or request changed")
+            review = review_attempt["result"]
+            if review is None or review.get("request_sha256") != _request_hash(review_prompt, REPORT_SCHEMA, set()):
+                raise RuntimeError("review is unresolved or request changed")
         if analysis["response"]["comparison"] != _comparison(metrics) or review["response"]["comparison"] != _comparison(metrics):
             raise ValueError("agent comparison disagrees with fixed metrics")
         _observe_budget(registry, [build, analysis, review])

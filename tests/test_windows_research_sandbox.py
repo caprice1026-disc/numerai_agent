@@ -3,10 +3,23 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from orchestrator.windows_research_sandbox import stage, synthetic_test_session, verify_staged
+from types import SimpleNamespace
+
+from orchestrator.windows_research_sandbox import _verify_native_budget, native_budget_config, stage, synthetic_test_session, verify_staged
 
 
 class WorkspaceStagingTests(unittest.TestCase):
+    def test_native_budget_requires_exact_effective_configuration(self):
+        config = native_budget_config(1000)
+        codex = SimpleNamespace(_client=SimpleNamespace(_request_raw=lambda *args: {"config": {"features": {"rollout_budget": config}}}))
+        _verify_native_budget(codex, Path("."), 1000)
+        config["enabled"] = False
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            _verify_native_budget(codex, Path("."), 1000)
+        for value in (0, 1, True, 1000001):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                native_budget_config(value)
+
     def test_rejects_invalid_paths_and_changed_or_linked_files(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory)
@@ -36,7 +49,7 @@ class WorkspaceStagingTests(unittest.TestCase):
 class WindowsSandboxIntegrationTests(unittest.TestCase):
     def test_sdk_preflight_uses_fresh_workspace(self):
         with tempfile.TemporaryDirectory() as directory:
-            with synthetic_test_session(directory, {"input.txt": b"safe"}) as (_, thread, workspace, manifest):
+            with synthetic_test_session(directory, {"input.txt": b"safe"}, native_limit=1000) as (_, thread, workspace, manifest):
                 self.assertTrue(thread.id)
                 self.assertEqual((workspace / "input.txt").read_bytes(), b"safe")
                 verify_staged(workspace, manifest)

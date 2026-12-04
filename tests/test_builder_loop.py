@@ -5,11 +5,25 @@ import unittest
 from unittest.mock import patch
 
 from orchestrator.budget import Budget
-from orchestrator.builder_loop import PLAN_SCHEMA, TRIAL, _sdk_stage, run
+from orchestrator.builder_loop import PLAN_SCHEMA, TRIAL, _next_native_limit, _sdk_stage, run
 from registry.store import Registry
 
 
 class BuilderLoopTests(unittest.TestCase):
+    def test_next_native_limit_respects_observed_remaining_capacity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            registry = Registry(Path(directory) / "registry.sqlite")
+            try:
+                registry.register_trial(TRIAL, {"synthetic": True})
+                registry.transition(TRIAL, "start", "running", {})
+                self.assertEqual(_next_native_limit(registry, 0), 100000)
+                self.assertEqual(_next_native_limit(registry, 499000), 1000)
+                with self.assertRaisesRegex(RuntimeError, "insufficient"):
+                    _next_native_limit(registry, 500000)
+                self.assertEqual(registry.get_trial(TRIAL)["state"], "failed")
+            finally:
+                registry.close()
+
     def test_observed_overrun_stops_before_training(self):
         with tempfile.TemporaryDirectory() as directory:
             def observe(registry, stages):
@@ -38,8 +52,9 @@ class BuilderLoopTests(unittest.TestCase):
                           "roles": {}, "items": [], "parent_usage": None, "child_usage": None}
                 with patch("orchestrator.builder_loop.run_turn", return_value=object()) as turn, \
                         patch("orchestrator.builder_loop._sdk_result", return_value=record):
-                    first = _sdk_stage(registry, None, thread, "test", "prompt", PLAN_SCHEMA, {"builder"})
-                    self.assertEqual(first, _sdk_stage(registry, None, thread, "test", "prompt", PLAN_SCHEMA, {"builder"}))
+                    first = _sdk_stage(registry, None, thread, "test", "prompt", PLAN_SCHEMA, {"builder"}, native_limit=1000)
+                    self.assertEqual(first["native_limit"], 1000)
+                    self.assertEqual(first, _sdk_stage(registry, None, thread, "test", "prompt", PLAN_SCHEMA, {"builder"}, native_limit=500))
                     self.assertEqual(turn.call_count, 1)
                     with self.assertRaisesRegex(RuntimeError, "request changed"):
                         _sdk_stage(registry, None, thread, "test", "changed", PLAN_SCHEMA, {"builder"})

@@ -30,3 +30,5 @@ Windows MXCの実験的な境界はshellと一部の経路しか検査してお�
 実SDKのResearchが15葉から7葉への変更を提案し、Builderが許可形式の `candidate.py` を書いた。sourceのhashとworkspace manifestを確認し、別々のDocker jobで15葉baselineと7葉候補を学習した。合成データ80銘柄・1日で両者のCorrは約0.9531、差は0だった。Evaluatorと新規Reviewerは改善なしと解釈し、1日の合成試験という制限をReviewerが記録した。完了後の再実行はsource・model・予測・metricsのhashを照合して保存済み結果を返した。実データでの性能ではない。
 
 途中のSDK attemptがrunningのときは自動再送しない。Docker attemptは保存済みcontainerとfingerprintを照合する。各SDK段階の後に親子の保存記録からtoken使用量の観測下限を照合し、予約500000を超えた場合は次の処理に進まない。実績の完全性とwall-clockは確定できないため予算予約を保持している。料金やLLM tokenを実行中に厳密に止める機能ではない。詳細は `thread-usage.md` を参照。
+
+さらに各SDK sessionに、残った観測予算に応じたruntime側の補助上限を設定する。これはcached入力を含まない重み付き単位であり、各responseの後で判定され、session再起動でリセットされる。詳細と実測は `native-rollout-budget.md` を参照。
