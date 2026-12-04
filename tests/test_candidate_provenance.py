@@ -1,4 +1,5 @@
 import hashlib
+from importlib.metadata import version
 import json
 from pathlib import Path
 import sys
@@ -15,6 +16,7 @@ from deployment.ledger import DeploymentLedger
 from deployment.provenance import CandidatePackages, VerifiedDeploymentLedger
 from evaluation.candidate import CandidateFiles
 from evaluation.holdout import HoldoutLedger, policy_hash
+from evaluation.holdout_scoring import HoldoutScoring
 from models.baseline import train_predict
 from registry.store import Registry
 
@@ -35,6 +37,10 @@ class CandidateProvenanceTests(unittest.TestCase):
         validation = train.drop(columns="target_jupiter_60").copy()
         validation["date"] = "2020-02-01"
         _, model, _ = train_predict(train, validation, ["feature_a", "feature_b"], "target_jupiter_60", 7)
+        reversed_train = train.copy()
+        reversed_train["target_jupiter_60"] = 1.0 - reversed_train["target_jupiter_60"]
+        _, self.baseline_model, _ = train_predict(reversed_train, validation, ["feature_a", "feature_b"], "target_jupiter_60", 7)
+        self.train = train
         model_path = self.root / "model"
         model.save_model(str(model_path))
         runtime = {"python": f"{sys.version_info.major}.{sys.version_info.minor}",
@@ -59,20 +65,29 @@ class CandidateProvenanceTests(unittest.TestCase):
         return artifacts
 
     def pass_holdout(self):
-        policy = {"min_dates": 1, "min_mean_difference": 0.01, "min_yearly_difference": -0.1,
-                  "scorer_version": "v1", "numerai_tools_version": "0.4.3"}
+        dataset = self.root / "holdout.parquet"
+        self.train.to_parquet(dataset, index=False)
+        self.registry.register_artifact("dataset", "trial", "holdout_dataset", dataset, "protected")
+        baseline_path = self.root / "baseline-model"
+        self.baseline_model.save_model(str(baseline_path))
+        self.registry.register_artifact("baseline", "trial", "baseline_model", baseline_path, "research")
+        keys = [["2020-01-01", value] for value in sorted(self.train["numerai_ticker"])]
+        key_hash = hashlib.sha256(json.dumps(keys, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        policy = {"min_dates": 1, "min_mean_difference": -0.1, "min_yearly_difference": -0.1,
+                  "scorer_version": "v1", "numerai_tools_version": version("numerai-tools")}
         cohort = {"start": "2020-01-01", "end": "2020-12-31", "label_start": "2020-01-02",
-                  "label_end": "2021-03-31", "target": "target_jupiter_60", "dataset_sha256": "b" * 64,
-                  "coverage_sha256": "c" * 64, "policy_sha256": policy_hash(policy),
+                  "label_end": "2021-03-31", "target": "target_jupiter_60", "dataset_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest(),
+                  "coverage_sha256": key_hash, "policy_sha256": policy_hash(policy),
                   "exposure_history_sha256": self.holdout.exposure_history_hash(), "max_queries": 1}
         self.holdout.register_cohort("cohort", cohort)
+        scoring = HoldoutScoring(self.registry)
+        scoring.configure("cohort", "dataset", "baseline")
         query = self.holdout.reserve("cohort", self.candidate)
         self.holdout.claim(query, "job")
         review = {"candidate_id": self.candidate, "approved": True, "receipt_sha256": "f" * 64}
-        metrics = {"key_sha256": "c" * 64, "spec_version": "v1", "numerai_tools_version": "0.4.3",
-                   "daily": [{"date": "2020-04-01", "count": 3, "candidate": 0.2, "baseline": 0.1, "difference": 0.1}],
-                   "mean_difference": 0.1, "yearly_mean_difference": {"2020": 0.1}}
-        self.holdout.finish(query, policy, review, metrics)
+        self.assertEqual(scoring.score_and_finish(query, policy, review), "pass")
+        self.assertEqual(scoring.score_and_finish(query, policy, review), "pass")
+        self.assertGreater(self.holdout.get_protected_receipt(query)["metrics"]["mean_difference"], 0.1)
         return query
 
     def build(self):
@@ -94,6 +109,18 @@ class CandidateProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not bound"):
             ledger.prepare("bad", "model", 1413, self.candidate, query, "d" * 64, {"runtime": "test"})
         ledger.prepare("request", "model", 1413, self.candidate, query, result["package_sha256"], {"runtime": "test"})
+        dataset = self.root / "holdout.parquet"
+        original_dataset = dataset.read_bytes()
+        dataset.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "holdout artifact hash mismatch"):
+            ledger.claim_send("request")
+        dataset.write_bytes(original_dataset)
+        baseline = self.root / "baseline-model"
+        original_baseline = baseline.read_bytes()
+        baseline.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "holdout artifact hash mismatch"):
+            ledger.claim_send("request")
+        baseline.write_bytes(original_baseline)
         (self.root / "first-model").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "component hash mismatch"):
             ledger.claim_send("request")
@@ -105,6 +132,17 @@ class CandidateProvenanceTests(unittest.TestCase):
         (self.root / "predict.pkl").write_bytes(payload)
         self.assertTrue(ledger.claim_send("request"))
         self.assertFalse(ledger.claim_send("request"))
+
+    def test_missing_scoring_proof_and_late_input_binding_are_rejected(self):
+        result = self.build()
+        query = self.pass_holdout()
+        self.registry.connection.execute("DELETE FROM holdout_scoring_proofs WHERE query_id = ?", (query,))
+        with self.assertRaisesRegex(ValueError, "scoring proof"):
+            VerifiedDeploymentLedger(self.registry).prepare("request", "model", 1413, self.candidate, query,
+                                                            result["package_sha256"], {"runtime": "test"})
+        self.registry.connection.execute("DELETE FROM holdout_scoring_inputs WHERE cohort_id = ?", ("cohort",))
+        with self.assertRaisesRegex(ValueError, "before any query"):
+            HoldoutScoring(self.registry).configure("cohort", "dataset", "baseline")
 
     def test_rejects_unbound_candidate_and_mismatched_component_kind(self):
         legacy = self.holdout.register_candidate(dict.fromkeys(self.contents, "a" * 64))

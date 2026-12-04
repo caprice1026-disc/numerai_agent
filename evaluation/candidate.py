@@ -3,9 +3,39 @@
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 from evaluation.holdout import COMPONENTS, freeze_candidate
 from registry.store import _json, _now
+
+
+def inference_spec(contents):
+    """候補が現在の固定推論・パッケージ実装で扱える設定か検査する。"""
+    import cloudpickle
+    import lightgbm
+    from deployment import package, predict
+
+    try:
+        features = json.loads(contents["features"])
+        runtime = json.loads(contents["dependencies"])
+        modes = [json.loads(contents[name]) for name in ("preprocessing", "neutralization", "ensemble")]
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError("candidate settings are invalid JSON") from exc
+    if modes != [{"mode": "none"}] * 3:
+        raise ValueError("only candidates without additional transforms are supported")
+    if not isinstance(features, dict) or set(features) != {"features", "missing_features"}:
+        raise ValueError("candidate features are invalid")
+    if not isinstance(runtime, dict) or set(runtime) != {"python", "lightgbm", "cloudpickle", "package_sha256"}:
+        raise ValueError("candidate dependencies are invalid")
+    if contents["inference_code"] != Path(predict.__file__).read_bytes():
+        raise ValueError("inference code does not match candidate")
+    if runtime["package_sha256"] != hashlib.sha256(Path(package.__file__).read_bytes()).hexdigest():
+        raise ValueError("packaging code does not match candidate")
+    versions = {"python": f"{sys.version_info.major}.{sys.version_info.minor}",
+                "lightgbm": lightgbm.__version__, "cloudpickle": cloudpickle.__version__}
+    if {name: runtime[name] for name in versions} != versions:
+        raise ValueError("runtime does not match candidate")
+    return features, versions
 
 
 class CandidateFiles:

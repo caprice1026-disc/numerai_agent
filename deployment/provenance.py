@@ -1,12 +1,11 @@
 """検証済み候補から固定された予測関数を生成する。"""
 
 import hashlib
-import json
-from pathlib import Path
 
-from deployment import package, predict
+from deployment import package
 from deployment.ledger import DeploymentLedger
-from evaluation.candidate import CandidateFiles
+from evaluation.candidate import CandidateFiles, inference_spec
+from evaluation.holdout_scoring import HoldoutScoring
 from registry.store import _now
 
 
@@ -25,23 +24,7 @@ class CandidatePackages:
         if registry.connection is not self.connection:
             raise ValueError("registry connection must match")
         contents = self.candidates.read(candidate_id)
-        try:
-            features = json.loads(contents["features"])
-            runtime = json.loads(contents["dependencies"])
-            modes = [json.loads(contents[name]) for name in ("preprocessing", "neutralization", "ensemble")]
-        except (UnicodeError, ValueError) as exc:
-            raise ValueError("candidate settings are invalid JSON") from exc
-        if modes != [{"mode": "none"}] * 3:
-            raise ValueError("only candidates without additional transforms are supported")
-        if not isinstance(features, dict) or set(features) != {"features", "missing_features"}:
-            raise ValueError("candidate features are invalid")
-        if not isinstance(runtime, dict) or set(runtime) != {"python", "lightgbm", "cloudpickle", "package_sha256"}:
-            raise ValueError("candidate dependencies are invalid")
-        if contents["inference_code"] != Path(predict.__file__).read_bytes():
-            raise ValueError("inference code does not match candidate")
-        if runtime["package_sha256"] != hashlib.sha256(Path(package.__file__).read_bytes()).hexdigest():
-            raise ValueError("packaging code does not match candidate")
-        versions = {name: runtime[name] for name in ("python", "lightgbm", "cloudpickle")}
+        features, versions = inference_spec(contents)
         result = package._package_bytes(contents["model"], hashlib.sha256(contents["model"]).hexdigest(),
                                         features["features"], features["missing_features"], output_path, versions)
         registry.register_artifact(artifact_id, trial_id, "submission_package", output_path, "research")
@@ -84,6 +67,11 @@ class VerifiedDeploymentLedger(DeploymentLedger):
         super().__init__(registry)
         self.registry = registry
         self.packages = CandidatePackages(registry)
+        self.scoring = HoldoutScoring(registry)
+
+    def _check_holdout(self, candidate_id, query_id):
+        super()._check_holdout(candidate_id, query_id)
+        self.scoring.verify(query_id, candidate_id)
 
     def _check_package(self, candidate_id, package_sha256):
         self.packages.verify(candidate_id, package_sha256, self.registry)

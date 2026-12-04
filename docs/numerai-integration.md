@@ -122,7 +122,7 @@ Authorization = "NUMERAI_MCP_AUTH"
 
 ### 5.1 自前推論から予測を提出する
 
-現在の `deployment.provenance.VerifiedDeploymentLedger` は、実ファイルに結び付けた候補と、その候補から作ったパッケージを提出準備時・送信開始時に照合する。`DeploymentLedger` 単体はパッケージの照合方法を持たないため、これらの操作を拒否する。どちらもNumeraiへ送信しない。候補ファイルの照合は Holdout の採点がそのファイルを使用した証拠ではなく、独立reviewの実体や過去データの時点整合性も保証しない。SQLiteや成果物を書き換えられる同一OS権限の相手を防ぐ境界でもない。
+現在の `deployment.provenance.VerifiedDeploymentLedger` は、実ファイルに結び付けた候補、その候補から作ったパッケージ、固定された評価データと基準モデルからの採点記録を提出準備時・送信開始時に照合する。`DeploymentLedger` 単体はパッケージの照合方法を持たないため、これらの操作を拒否する。どちらもNumeraiへ送信しない。採点処理は同一プロセス上の試作であり、独立reviewの実体や過去データの時点整合性は未検証。SQLiteや成果物を書き換えられる同一OS権限の相手を防ぐ境界でもない。
 
 自前環境でlive特徴量から推論し、予測だけを送る。モデルと実装を自分の環境へ置ける。APIの認証・期限確認・推論・提出・失敗時の復旧を、自前のSubmission Workerが管理する。[Submissions](https://docs.numer.ai/numerai-tournament/submissions)
 
