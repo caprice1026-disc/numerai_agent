@@ -171,6 +171,14 @@ class Registry:
             return False
         return size == row[2] and digest.hexdigest() == row[1]
 
+    def get_artifact(self, artifact_id):
+        row = self.connection.execute(
+            "SELECT trial_id, kind, path, sha256, size_bytes, visibility, created_at FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("unknown artifact")
+        return dict(zip(("trial_id", "kind", "path", "sha256", "size_bytes", "visibility", "created_at"), row))
+
     def reserve_attempt(self, attempt_id, idempotency_key, trial_id, stage, external_job_id):
         for value, name in ((attempt_id, "attempt_id"), (idempotency_key, "idempotency_key"),
                             (trial_id, "trial_id"), (stage, "stage"), (external_job_id, "external_job_id")):

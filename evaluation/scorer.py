@@ -27,8 +27,12 @@ def _prepare(frame, value_column):
         if pd.api.types.is_numeric_dtype(result["date"]):
             raise ValueError("numeric dates are not supported")
         dates = pd.to_datetime(result["date"], format="%Y-%m-%d", errors="raise")
-        if dates.isna().any() or (dates.dt.normalize() != dates).any() or dates.dt.tz is not None:
-            raise ValueError("dates must be timezone-free calendar dates")
+        if dates.dt.tz is not None:
+            if str(dates.dt.tz) != "UTC":
+                raise ValueError("timezone must be UTC")
+            dates = dates.dt.tz_localize(None)
+        if dates.isna().any() or (dates.dt.normalize() != dates).any():
+            raise ValueError("dates must be calendar dates")
         result["date"] = dates
     except (TypeError, ValueError, AttributeError) as exc:
         raise ValueError(f"{value_column}: invalid date") from exc

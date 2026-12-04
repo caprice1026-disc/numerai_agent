@@ -14,9 +14,11 @@ def _key_hash(frame):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def split_fold(rows, training_cutoff, validation_start, validation_end):
+def split_fold(rows, training_cutoff, validation_start, validation_end, target_column="target"):
     """各日付の行をまとめ、未成熟または重複する学習ラベルを除外する。"""
-    required = {"date", "numerai_ticker", "label_start", "label_end", "label_available_at", "target"}
+    if not isinstance(target_column, str) or not target_column:
+        raise ValueError("target_column must be a non-empty string")
+    required = {"date", "numerai_ticker", "label_start", "label_end", "label_available_at", target_column}
     if not isinstance(rows, pd.DataFrame) or rows.empty or not rows.columns.is_unique:
         raise ValueError("rows must be a non-empty table with unique columns")
     if not required.issubset(rows.columns):
@@ -47,11 +49,11 @@ def split_fold(rows, training_cutoff, validation_start, validation_end):
         raise ValueError("date must identify a UTC calendar day")
     if data.duplicated(["date", "numerai_ticker"]).any():
         raise ValueError("duplicate key")
-    if (not pd.api.types.is_numeric_dtype(data["target"])
-            or pd.api.types.is_bool_dtype(data["target"])
-            or pd.api.types.is_complex_dtype(data["target"])):
+    if (not pd.api.types.is_numeric_dtype(data[target_column])
+            or pd.api.types.is_bool_dtype(data[target_column])
+            or pd.api.types.is_complex_dtype(data[target_column])):
         raise ValueError("target must be numeric")
-    observed = data["target"].dropna().to_numpy(dtype=float)
+    observed = data[target_column].dropna().to_numpy(dtype=float)
     if not np.isfinite(observed).all():
         raise ValueError("target must be finite when present")
     if (data["label_start"] > data["label_end"]).any() or (data["date"] > data["label_start"]).any():
@@ -70,7 +72,7 @@ def split_fold(rows, training_cutoff, validation_start, validation_end):
     before_validation = data["date"] < start
     available = data["label_available_at"] <= cutoff
     nonoverlap = data["label_end"] < first_validation_label
-    mature = data["target"].notna()
+    mature = data[target_column].notna()
     training_mask = before_validation & available & nonoverlap & mature
     training = data.loc[training_mask].copy()
     if training.empty:
@@ -89,6 +91,7 @@ def split_fold(rows, training_cutoff, validation_start, validation_end):
         excluded_dates.append({"date": day.date().isoformat(), "count": len(group),
                                "reasons": {name: int(group[name].sum()) for name in exclusions}})
     return training, validation, {"training_cutoff": cutoff.isoformat(),
+                                  "target_column": target_column,
                                   "validation_start": start.isoformat(),
                                   "validation_end": end.isoformat(),
                                   "training_key_sha256": _key_hash(training),
