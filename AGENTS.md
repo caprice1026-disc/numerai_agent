@@ -20,7 +20,7 @@ Unless otherwise specified, the working directory is set to the root directory o
 
 ## 現在の状態
 
-このリポジトリは設計文書とディレクトリ雛形の段階にある。最初に `docs/README.md`、`docs/decisions/README.md`、`docs/implementation-plan.md` を読む。未実装の機能や未実施の検証を、完了したものとして報告しない。
+このリポジトリは初期実装の段階にある。最初に `docs/README.md`、`docs/decisions/README.md`、`docs/implementation-plan.md` と `.agent/` の進捗を読む。未実装の機能や未実施の検証を、完了したものとして報告しない。
 
 ユーザーの明示的な指示が優先される。将来の研究ジョブで許可する変更範囲と、リポジトリ全体を開発する作業の権限は区別する。通常の文書・実装作業ごとに追加の承認段階を作らない。
 

@@ -51,6 +51,8 @@ scorerは外部状態を変更せず同じ入力を何度でも評価できる�
 
 分割器は合成データでラベルの未公開と期間重複を除外し、同日の別銘柄を同じ評価区間に置いた。日時の正規化後の重複も拒否した。評価targetの欠損は自動除外せずscorerで拒否する。公式の実データから利用可能時刻を導く規則と保護境界は未検証。
 
+NumerAPIの一覧に `v6.0/features.json`、`v6.0/train.parquet`、`v6.0/validation.parquet` が存在した。取得した特徴量定義のSHA-256は `ee6c00bc9d5cb78aaab986630138512945301a3c588865ad61da5d0dea5ff634`、smallは101列で `feature_country` を含み、allは1040列、`target_jupiter_60` の記述があった。trainのParquet metadataは4,329,443行、22 row groupで、`date` と `numerai_ticker` と `feature_country` はstring、`target_jupiter_60` はfloat、`feature_intelligence_1` はint8だった。他のsmall列とtarget公開時刻はまだ確認していない。
+
 ## インターフェースと依存
 
 `evaluation.scorer.score(targets, candidate, baseline, spec_version)` はpandas DataFrameを受け取りJSON互換の辞書を返す。各表は `date`、`numerai_ticker` とそれぞれ `target`、`prediction` を持つ。`numerai-tools==0.4.3` と固定されたnumpy、pandas、scipyを `requirements.lock` から導入する。
@@ -58,3 +60,5 @@ scorerは外部状態を変更せず同じ入力を何度でも評価できる�
 変更記録（2026-12-05）: 合成データの検証結果を記録し、scorer部分の進捗を更新した。
 
 変更記録（2026-12-05）: 時点指定の分割器とその制限を追記した。
+
+変更記録（2026-12-05）: 実際のデータ一覧と取得した特徴量定義のhashを記録した。
