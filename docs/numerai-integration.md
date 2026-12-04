@@ -2,7 +2,7 @@
 
 調査基準日：2026-12-05（JST）
 
-状態：公式文書と公開SDK実装の確認。インストール、認証付きAPI実行、Diagnostics投入、ライブ提出は未実施。
+状態：公式文書と公開SDK実装を確認し、MCPのインストールと認証付き接続を実施済み。Diagnostics投入とライブ提出は未実施。
 
 ## 1. 自動化できる範囲
 
@@ -121,6 +121,8 @@ Authorization = "NUMERAI_MCP_AUTH"
 ## 5. 予測提出とModel Uploads
 
 ### 5.1 自前推論から予測を提出する
+
+現在の `deployment.provenance.VerifiedDeploymentLedger` は、実ファイルに結び付けた候補と、その候補から作ったパッケージを提出準備時・送信開始時に照合する。`DeploymentLedger` 単体はパッケージの照合方法を持たないため、これらの操作を拒否する。どちらもNumeraiへ送信しない。候補ファイルの照合は Holdout の採点がそのファイルを使用した証拠ではなく、独立reviewの実体や過去データの時点整合性も保証しない。SQLiteや成果物を書き換えられる同一OS権限の相手を防ぐ境界でもない。
 
 自前環境でlive特徴量から推論し、予測だけを送る。モデルと実装を自分の環境へ置ける。APIの認証・期限確認・推論・提出・失敗時の復旧を、自前のSubmission Workerが管理する。[Submissions](https://docs.numer.ai/numerai-tournament/submissions)
 

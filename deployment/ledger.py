@@ -54,6 +54,9 @@ class DeploymentLedger:
         if snapshot is None and attestation is None:
             raise ValueError("holdout exposure history is unverified")
 
+    def _check_package(self, candidate_id, package_sha256):
+        raise ValueError("package provenance is unverified; use VerifiedDeploymentLedger")
+
     def prepare(self, request_id, model_id, round_number, candidate_id, holdout_query_id, package_sha256, spec):
         for value, name in ((request_id, "request_id"), (model_id, "model_id"), (holdout_query_id, "holdout_query_id")):
             _identifier(value, name)
@@ -66,6 +69,7 @@ class DeploymentLedger:
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             self._check_holdout(candidate_id, holdout_query_id)
+            self._check_package(candidate_id, package_sha256)
             existing = self.connection.execute(
                 "SELECT model_id, round_number, candidate_id, holdout_query_id, package_sha256, spec "
                 "FROM deployment_requests WHERE request_id = ?", (request_id,)
@@ -84,10 +88,11 @@ class DeploymentLedger:
     def claim_send(self, request_id):
         self.connection.execute("BEGIN IMMEDIATE")
         try:
-            row = self.connection.execute("SELECT state, candidate_id, holdout_query_id FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
+            row = self.connection.execute("SELECT state, candidate_id, holdout_query_id, package_sha256 FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
             if row is None:
                 raise ValueError("unknown deployment request")
             self._check_holdout(row[1], row[2])
+            self._check_package(row[1], row[3])
             claimed = row[0] == "prepared"
             if claimed:
                 self.connection.execute("UPDATE deployment_requests SET state = 'sending' WHERE request_id = ?", (request_id,))

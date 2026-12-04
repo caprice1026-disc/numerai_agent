@@ -9,6 +9,13 @@ from evaluation.holdout import COMPONENTS, HoldoutLedger, policy_hash
 from registry.store import Registry
 
 
+class SyntheticDeploymentLedger(DeploymentLedger):
+    """状態遷移だけを架空ハッシュで試す。実際の提出に使用しない。"""
+
+    def _check_package(self, candidate_id, package_sha256):
+        pass
+
+
 class DeploymentLedgerTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -32,7 +39,7 @@ class DeploymentLedgerTests(unittest.TestCase):
                    "daily": [{"date": "2020-04-01", "count": 3, "candidate": 0.2, "baseline": 0.1, "difference": 0.1}],
                    "mean_difference": 0.1, "yearly_mean_difference": {"2020": 0.1}}
         holdout.finish(self.query, policy, review, metrics)
-        self.ledger = DeploymentLedger(self.registry)
+        self.ledger = SyntheticDeploymentLedger(self.registry)
 
     def prepare(self, request_id="request"):
         self.ledger.prepare(request_id, "model", 1413, self.candidate, self.query, "d" * 64, {"runtime": "v1"})
@@ -57,7 +64,7 @@ class DeploymentLedgerTests(unittest.TestCase):
         def claim(_):
             registry = Registry(self.path)
             try:
-                return DeploymentLedger(registry).claim_send("request")
+                return SyntheticDeploymentLedger(registry).claim_send("request")
             finally:
                 registry.close()
 

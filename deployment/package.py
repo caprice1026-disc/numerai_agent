@@ -13,6 +13,10 @@ from deployment.predict import make_predict
 
 
 def package_model(model_path, expected_model_sha256, features, missing_features, output_path, runtime):
+    return _package_bytes(Path(model_path).read_bytes(), expected_model_sha256, features, missing_features, output_path, runtime)
+
+
+def _package_bytes(model_bytes, expected_model_sha256, features, missing_features, output_path, runtime):
     required = {"python", "lightgbm", "cloudpickle"}
     if not isinstance(runtime, dict) or set(runtime) != required:
         raise ValueError("runtime must specify python, lightgbm and cloudpickle versions")
@@ -23,7 +27,6 @@ def package_model(model_path, expected_model_sha256, features, missing_features,
     if (not isinstance(expected_model_sha256, str) or len(expected_model_sha256) != 64
             or any(character not in "0123456789abcdef" for character in expected_model_sha256)):
         raise ValueError("expected model hash must be SHA-256")
-    model_bytes = Path(model_path).read_bytes()
     if hashlib.sha256(model_bytes).hexdigest() != expected_model_sha256:
         raise ValueError("model hash mismatch")
     try:
