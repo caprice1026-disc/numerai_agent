@@ -28,6 +28,8 @@ ResearchとBuilderが合成試行の許可された変更を選び、隔離runne
 
 合成データだけを使う。SDKの設定でMCPの可視性を確認するが、共有filesystemやネットワークのOS隔離ではない。child usageと厳密な料金上限は未確認。正式なHoldout評価や提出への接続は禁止する。
 
+この合成試行の `code_mode_host=false` は実行toolも無効化するため、Builderが変更を選んだ証拠ではあっても、Builderによるコードの実装・実行を確認したものではない。別のWindows MXC実験でBuilderの実シェルと境界継承を試験したが、この合成loopにはまだ接続していない。
+
 ## 結果
 
 実SDKとDockerで2回の合成試行を行い、1回目はResearchとBuilderが符号反転を選び、固定scorerによる候補とbaselineの差は約-1.9062だった。EvaluatorとReviewerはともに悪化と報告した。依頼内容のhashによる再開時照合を追加した2回目はidentityを選び、差は0、両者は同等と報告した。子3役の実イベント、roleと親ID、Reviewerの新規thread、MCP無効、正式metricsと各応答を台帳に保存した。完了後の再実行はSDKやDockerを呼ばず成果物のhashを検証して同じ結果を返した。

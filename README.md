@@ -49,6 +49,8 @@ Python 3.10.9のWindows環境で確認した依存関係は `requirements.lock` 
 
 Codexの3役と新規Reviewerも接続する合成試験は `python -m orchestrator.agent_toy <出力先> <信頼済みimage ID>` で実行する。SDK認証と利用枠が必要で、未確定のSDK要求は自動で再送しない。子agentの使用量、金額上限、実データの隔離は未確立であり、本格的な自動研究や昇格処理ではない。手順は [.agent/agent-toy-loop.md](.agent/agent-toy-loop.md) を参照。
 
+上記の合成試験は `code_mode_host` が無効で、Builderは許可された変換を選ぶだけでコードを実行しない。別途、Windows MXCで新規workspaceとアクセス制限を検証する実験的な準備処理を追加したが、本格研究にはまだ接続していない。検証範囲と未確認のtoolは [.agent/windows-research-isolation.md](.agent/windows-research-isolation.md) を参照。
+
 固定した実train部分とround 1413のlive特徴量で、Docker内の学習・公式推論・予測キーの照合を行う技術試験もある。入力snapshotとimageの条件、再現方法、未完了の境界は [.agent/real-live-baseline.md](.agent/real-live-baseline.md) を参照。提出や成績評価は行わない。
 
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。

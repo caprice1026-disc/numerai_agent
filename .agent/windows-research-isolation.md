@@ -1,0 +1,37 @@
+# Windows上の研究用sandboxを検証する
+
+この計画は `PLANS.md` に従って更新する。実Holdoutの安全を証明する前提には使わない。
+
+## 目的
+
+Codex SDKのモデル通信を維持しながら、モデルが実行するコマンドには新規作業領域だけを渡し、外部filesystemとnetworkを制限する。事前に架空ファイル、環境変数、通信、Docker経由の遮断を機械検査する。
+
+## 進捗
+
+- [x] (2026-12-05) Codex 0.174.0のWindows MXCで、モデル実行コマンドのファイル・通信・環境変数・Docker照会を架空データで検証した。
+- [x] (2026-12-05) 新しい入力だけを持つ作業領域を作り、同じ制限と起動前検査を再利用可能にした。
+- [ ] Builder子threadのシェルに読取・環境変数・localhost制限が継承されることを確認した。個別tool、共有設定、他の経路と実データ研究への結合は残る。
+
+## 発見と判断
+
+`:root = read` と特定ファイルだけの `deny` では、許可領域に事前作成された同一ファイルのhardlinkから読めた。`:root = deny`、`:minimal = read`、新規workspaceだけの `write` ではworkspace外の読取と新規hardlink作成が拒否されたが、既存hardlinkは読める。したがって使用するworkspaceは空から作り、許可されたbyte列を新しい通常ファイルとして書き込み、各ファイルのhardlink数とhash、予期しない項目を検査する。
+
+SDKの `sandbox=Sandbox.read_only` は旧sandbox指定で、named permission profileを上書きし得る。新profileではその引数を渡さず、昇格要求はdeny_allとする。Windows MXCで `shell_environment_policy.inherit=none` にすると `SYSTEMROOT` が必要であり、それのみ設定する。`project_doc_max_bytes=0` なしではworkspace外のAGENTS.md探索に失敗した。
+
+既存のtoy設定は `code_mode_host=false` であり、実行toolも無効化されていた。モデルが試験の数値を推測して返した例を観測したため、実際のcommandExecutionとstdoutを証拠とする。新しい実行実験ではcode mode hostを有効にする。
+
+## 手順と受入
+
+初期workspaceのファイルはbyte列から新規作成し、対象hash・通常ファイル・hardlink数を確認する。Windows MXC、`:root=deny`、`:minimal=read`、必要なPython runtimeとworkspaceのみ許可し、networkを無効化する。MCP一覧の全serverがdisabledであることを照合する。SDK app-serverのcommand/execで、許可ファイル、保護canary、hardlink作成、外部・localhost通信、Docker daemon、環境変数の各検査が期待どおりの場合だけセッションを渡す。プロセスは拡張権限を要求できない。
+
+## 制限
+
+上の検査は特定のローカルWindows・SDK版と代表的な経路の確認であり、全てのtool、共有Skills、既存cache、設定の可視性やhost障害を証明しない。外部APIへの接続手段を別に持つtoolや不適切なstaged inputはこの仕組みだけでは防げない。実Holdoutやcredentialをこの検査だけで委ねない。
+
+## 結果
+
+Codex 0.174.0、MXCで架空データを用いたSDKモデル生成commandは、public_read=true、secret_read=false、link_created=false、外部とlocalhost通信=false、Docker daemon=false、環境変数canary=falseを返した。stdoutとcommandExecutionの実行内容を確認した。直接CLIでは既存hardlinkを読めることも確認した。SDKのMCP一覧では有効なserverはなかった。
+
+3役を実際に起動した別の合成試験でBuilderのcommandExecutionとstdoutを確認した。Builderはworkspace内の架空ファイルを読めたが、外部の架空ファイル、親process由来の環境変数、localhostへは到達できなかった。シェル外の `apply_patch` による外部書換え試験ではモデルがtoolを呼ばず見送ったため、編集toolの権限境界は未検証のまま。
+
+`orchestrator.windows_research_sandbox.synthetic_test_session` は新規workspaceの通常ファイル・hash・hardlink数を検査し、SDK起動時に環境・アクセス・Docker pipeのcanaryを実行する。これは実Holdoutや本番credentialの分離を保証するAPIではない。テストでSDK終了時に未closeのstreamに関するResourceWarningを観測した。
