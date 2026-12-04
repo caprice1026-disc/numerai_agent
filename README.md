@@ -45,6 +45,8 @@ Python 3.10.9のWindows環境で確認した依存関係は `requirements.lock` 
 
 合成データで分割から学習、採点、台帳とartifact保存までを試すには、仮想環境で `python -m orchestrator.toy_campaign runs/toy-campaign` を実行する。同じ出力先の成功結果は再実行せず検証して返す。この試験はCodexによる仮説生成や実データの評価を含まない。
 
+学習をネットワークなしのDocker containerで実行する合成試験には `python -m orchestrator.isolated_toy <出力先> <信頼済みimage ID>` を使う。入力には学習ラベルと検証featureだけを渡し、検証targetの採点はホスト側で行う。imageの構築・再開手順と未完成の境界は [.agent/isolated-toy-campaign.md](.agent/isolated-toy-campaign.md) を参照する。
+
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。
 
 学習データ、モデル重み、APIキー、SQLite実体、保護対象の評価結果はGitに入れない。研究環境とHoldout・Deploymentのアクセス境界は、実際の実行基盤で実装する。ディレクトリ名やエージェントへの文章だけでは権限は分離されない。
