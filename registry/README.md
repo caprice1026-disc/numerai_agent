@@ -1,6 +1,6 @@
 # Experiment Registry
 
-状態：ディレクトリ雛形。実装はこれから。
+状態：SQLiteによるtrial、状態変更、artifact参照とhash照合を実装済み。attempt管理、artifact実体の保存とアクセス境界は未実装。
 
 全trial、系譜、状態イベント、artifact、照会履歴を保存するschemaとwriterを置く。
 
