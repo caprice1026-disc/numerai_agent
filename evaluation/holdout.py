@@ -3,6 +3,7 @@
 from datetime import date
 import hashlib
 import json
+import math
 import uuid
 
 from registry.store import _identifier, _json, _now
@@ -19,6 +20,78 @@ def freeze_candidate(components):
     if not isinstance(components, dict) or set(components) != COMPONENTS or not all(_hash(value) for value in components.values()):
         raise ValueError("candidate must contain all required component SHA-256 hashes")
     return hashlib.sha256(_json(components).encode("utf-8")).hexdigest()
+
+
+def policy_hash(policy):
+    required = {"min_dates", "min_mean_difference", "min_yearly_difference", "scorer_version", "numerai_tools_version"}
+    if not isinstance(policy, dict) or set(policy) != required:
+        raise ValueError("invalid promotion policy fields")
+    if type(policy["min_dates"]) is not int or policy["min_dates"] <= 0:
+        raise ValueError("min_dates must be positive")
+    for name in ("min_mean_difference", "min_yearly_difference"):
+        value = policy[name]
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"{name} must be finite")
+    _identifier(policy["scorer_version"], "scorer_version")
+    _identifier(policy["numerai_tools_version"], "numerai_tools_version")
+    return hashlib.sha256(_json(policy).encode("utf-8")).hexdigest()
+
+
+def evaluate_gate(cohort, candidate_id, policy, review, metrics):
+    """固定policy、独立review、同一coverageの正式metricsを機械判定する。"""
+    if not isinstance(cohort, dict) or policy_hash(policy) != cohort.get("policy_sha256"):
+        raise ValueError("promotion policy does not match the frozen cohort")
+    if not _hash(candidate_id) or not isinstance(review, dict) or review.get("candidate_id") != candidate_id:
+        raise ValueError("review does not match the frozen candidate")
+    if type(review.get("approved")) is not bool or not _hash(review.get("receipt_sha256")):
+        raise ValueError("independent review receipt is incomplete")
+    if (not isinstance(metrics, dict) or metrics.get("key_sha256") != cohort.get("coverage_sha256")
+            or metrics.get("spec_version") != policy["scorer_version"]
+            or metrics.get("numerai_tools_version") != policy["numerai_tools_version"]):
+        raise ValueError("metric coverage or scorer version does not match")
+    daily = metrics.get("daily")
+    if not isinstance(daily, list) or not daily:
+        raise ValueError("daily metrics are missing")
+    seen = set()
+    by_year = {}
+    differences = []
+    for entry in daily:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid daily metric")
+        day = _date(entry.get("date"))
+        if day in seen or not _date(cohort["start"]) <= day <= _date(cohort["end"]):
+            raise ValueError("daily metric date is duplicated or outside the cohort")
+        seen.add(day)
+        values = [entry.get(name) for name in ("candidate", "baseline", "difference")]
+        if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+            raise ValueError("daily metric is non-finite")
+        if not math.isclose(values[0] - values[1], values[2], rel_tol=1e-12, abs_tol=1e-12):
+            raise ValueError("daily difference is inconsistent")
+        if type(entry.get("count")) is not int or entry["count"] < 2:
+            raise ValueError("daily coverage is invalid")
+        differences.append(values[2])
+        by_year.setdefault(str(day.year), []).append(values[2])
+    mean_difference = sum(differences) / len(differences)
+    if (type(metrics.get("mean_difference")) not in (int, float)
+            or not math.isclose(metrics["mean_difference"], mean_difference, rel_tol=1e-12, abs_tol=1e-12)):
+        raise ValueError("aggregate difference is inconsistent")
+    yearly = metrics.get("yearly_mean_difference")
+    if not isinstance(yearly, dict) or set(yearly) != set(by_year):
+        raise ValueError("yearly metrics are incomplete")
+    for year, values in by_year.items():
+        value = yearly[year]
+        if type(value) not in (int, float) or not math.isfinite(value) or not math.isclose(value, sum(values) / len(values), rel_tol=1e-12, abs_tol=1e-12):
+            raise ValueError("yearly metric is inconsistent")
+    reasons = []
+    if not review["approved"]:
+        reasons.append("review")
+    if len(daily) < policy["min_dates"]:
+        reasons.append("date_count")
+    if mean_difference < policy["min_mean_difference"]:
+        reasons.append("mean_difference")
+    if any(value < policy["min_yearly_difference"] for value in yearly.values()):
+        reasons.append("yearly_difference")
+    return {"decision": "fail" if reasons else "pass", "reasons": reasons}
 
 
 def _date(value):
@@ -150,22 +223,28 @@ class HoldoutLedger:
             self.connection.execute("ROLLBACK")
             raise
 
-    def finish(self, query_id, decision, receipt_sha256):
-        if decision not in ("pass", "fail", "invalid") or not _hash(receipt_sha256):
-            raise ValueError("invalid decision or receipt")
+    def finish(self, query_id, policy, review, metrics):
         self.connection.execute("BEGIN IMMEDIATE")
         try:
-            row = self.connection.execute("SELECT state, decision, receipt_sha256 FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()
+            row = self.connection.execute(
+                "SELECT q.state, q.decision, q.receipt_sha256, q.candidate_id, c.definition "
+                "FROM holdout_queries q JOIN holdout_cohorts c ON c.cohort_id = q.cohort_id WHERE q.query_id = ?", (query_id,)
+            ).fetchone()
             if row is None:
                 raise ValueError("unknown query")
-            if row == ("completed", decision, receipt_sha256):
+            decision = evaluate_gate(json.loads(row[4]), row[3], policy, review, metrics)["decision"]
+            receipt = {"query_id": query_id, "candidate_id": row[3], "cohort": json.loads(row[4]),
+                       "policy": policy, "review": review, "metrics": metrics, "decision": decision}
+            receipt_sha256 = hashlib.sha256(_json(receipt).encode("utf-8")).hexdigest()
+            if row[:3] == ("completed", decision, receipt_sha256):
                 pass
-            elif row == ("running", None, None):
+            elif row[:3] == ("running", None, None):
                 self.connection.execute("UPDATE holdout_queries SET state = 'completed', decision = ?, receipt_sha256 = ?, completed_at = ? WHERE query_id = ?",
                                         (decision, receipt_sha256, _now(), query_id))
             else:
                 raise ValueError("query already completed with different result")
             self.connection.execute("COMMIT")
+            return decision
         except Exception:
             self.connection.execute("ROLLBACK")
             raise
