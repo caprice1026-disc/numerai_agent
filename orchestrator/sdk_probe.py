@@ -49,6 +49,16 @@ def verify_mcp_scope(codex, thread):
         seen_cursors.add(cursor)
 
 
+def verify_thread_identity(codex, thread_id, role, parent_id):
+    """保存されたthread属性を照合し、名前だけの役割分担を拒否する。"""
+    thread = codex._client.thread_read(thread_id).thread
+    if (thread.id != thread_id or thread.agent_role != role or thread.parent_thread_id != parent_id
+            or (parent_id is None and thread.forked_from_id is not None)):
+        raise ValueError("thread identity does not match the expected role and parent")
+    return {"thread_id": thread.id, "role": thread.agent_role,
+            "parent_thread_id": thread.parent_thread_id, "forked_from_id": thread.forked_from_id}
+
+
 def run_turn(thread, prompt, timeout_seconds=120):
     """期限時にturnの中断を要求し、返却状態を確認する。"""
     handle = thread.turn(prompt, output_schema=SCHEMA)
@@ -132,6 +142,11 @@ def run_probe(root, report, save):
         if not set(started.values()).issubset(completed):
             raise ValueError("not all role threads completed")
         report["role_threads"] = started
+        report["role_identities"] = {
+            role: verify_thread_identity(codex, thread_id, role, parent.id)
+            for role, thread_id in started.items()
+        }
+        save()
         reviewer = codex.thread_start(cwd=root, sandbox=Sandbox.read_only)
         report["reviewer_thread_id"] = reviewer.id
         report["reviewer_mcp"] = verify_mcp_scope(codex, reviewer)
@@ -147,6 +162,8 @@ def run_probe(root, report, save):
         report["reviewer_usage"] = review.usage.model_dump(mode="json") if review.usage else None
         save()
         validate_result(review.status.value, review.final_response)
+        report["reviewer_identity"] = verify_thread_identity(codex, reviewer.id, None, None)
+        save()
 
 
 def validate_result(status, response):

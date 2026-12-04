@@ -2,10 +2,25 @@ import unittest
 import threading
 from types import SimpleNamespace
 
-from orchestrator.sdk_probe import run_turn, validate_result, verify_mcp_scope
+from orchestrator.sdk_probe import run_turn, validate_result, verify_mcp_scope, verify_thread_identity
 
 
 class ProbeResultTests(unittest.TestCase):
+    def test_thread_identity_requires_role_parent_and_fresh_reviewer(self):
+        thread = SimpleNamespace(id="child", agent_role="builder", parent_thread_id="parent", forked_from_id=None)
+        client = SimpleNamespace(thread_read=lambda thread_id: SimpleNamespace(thread=thread))
+        codex = SimpleNamespace(_client=client)
+        verify_thread_identity(codex, "child", "builder", "parent")
+        for thread_id, role, parent in (("other", "builder", "parent"), ("child", "researcher", "parent"),
+                                        ("child", "builder", "other")):
+            with self.subTest(thread_id=thread_id, role=role, parent=parent), self.assertRaises(ValueError):
+                verify_thread_identity(codex, thread_id, role, parent)
+        thread.agent_role = None
+        thread.parent_thread_id = None
+        thread.forked_from_id = "earlier"
+        with self.assertRaises(ValueError):
+            verify_thread_identity(codex, "child", None, None)
+
     def test_mcp_scope_checks_all_pages_and_rejects_active_or_broken_servers(self):
         def server(status="disabled", tools=(), error=None):
             return SimpleNamespace(name="test", runtime_status=SimpleNamespace(value=status),

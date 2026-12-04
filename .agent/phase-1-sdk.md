@@ -55,6 +55,8 @@ SDK 0.174.0の単一threadは `completed` と `OK` を返した。toy課題は3�
 
 SDKのthread readで3つの子の `agent_role` がそれぞれ `researcher`、`builder`、`evaluator`、`parent_thread_id` がすべて親のIDと一致することを確認した。roleファイル内の指示文が実際に読み込まれたことは未確認。
 
+toy probeは保存された子のroleと親IDを毎回照合し、新規Reviewerには親とfork元がないことも検査する。子の表示名だけでは成功としない。
+
 SDK toyの親とReviewerに対し、apps、plugins、browser、computer use、code modeとweb検索を無効化し、MCP一覧の全ページでサーバーがdisabledかつ公開tool等が空であることを確認した。設定しない場合は多数のアプリ連携が見えたため、検証に失敗した場合はturnを開始しない。これはMCPの可視性の確認であり、共有filesystemやshell、ネットワークの権限を隔離した証拠ではない。
 
 ## インターフェースと依存
