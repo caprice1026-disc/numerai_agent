@@ -72,6 +72,10 @@ class VerifiedDeploymentLedger(DeploymentLedger):
     def _check_holdout(self, candidate_id, query_id):
         super()._check_holdout(candidate_id, query_id)
         self.scoring.verify(query_id, candidate_id)
+        self._check_review(candidate_id, query_id)
+
+    def _check_review(self, candidate_id, query_id):
+        raise ValueError("independent review evidence is not verified")
 
     def _check_package(self, candidate_id, package_sha256):
         self.packages.verify(candidate_id, package_sha256, self.registry)

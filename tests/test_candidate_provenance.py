@@ -21,6 +21,13 @@ from models.baseline import train_predict
 from registry.store import Registry
 
 
+class SyntheticVerifiedDeploymentLedger(VerifiedDeploymentLedger):
+    """採点・成果物の照合を合成レビューで試す。実提出には使わない。"""
+
+    def _check_review(self, candidate_id, query_id):
+        pass
+
+
 class CandidateProvenanceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -105,7 +112,10 @@ class CandidateProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "provenance is unverified"):
             DeploymentLedger(self.registry).prepare("legacy", "model", 1413, self.candidate, query,
                                                     result["package_sha256"], {"runtime": "test"})
-        ledger = VerifiedDeploymentLedger(self.registry)
+        with self.assertRaisesRegex(ValueError, "independent review evidence is not verified"):
+            VerifiedDeploymentLedger(self.registry).prepare("unreviewed", "model", 1413, self.candidate, query,
+                                                            result["package_sha256"], {"runtime": "test"})
+        ledger = SyntheticVerifiedDeploymentLedger(self.registry)
         with self.assertRaisesRegex(ValueError, "not bound"):
             ledger.prepare("bad", "model", 1413, self.candidate, query, "d" * 64, {"runtime": "test"})
         ledger.prepare("request", "model", 1413, self.candidate, query, result["package_sha256"], {"runtime": "test"})
@@ -138,8 +148,8 @@ class CandidateProvenanceTests(unittest.TestCase):
         query = self.pass_holdout()
         self.registry.connection.execute("DELETE FROM holdout_scoring_proofs WHERE query_id = ?", (query,))
         with self.assertRaisesRegex(ValueError, "scoring proof"):
-            VerifiedDeploymentLedger(self.registry).prepare("request", "model", 1413, self.candidate, query,
-                                                            result["package_sha256"], {"runtime": "test"})
+            SyntheticVerifiedDeploymentLedger(self.registry).prepare("request", "model", 1413, self.candidate, query,
+                                                                     result["package_sha256"], {"runtime": "test"})
         self.registry.connection.execute("DELETE FROM holdout_scoring_inputs WHERE cohort_id = ?", ("cohort",))
         with self.assertRaisesRegex(ValueError, "before any query"):
             HoldoutScoring(self.registry).configure("cohort", "dataset", "baseline")

@@ -65,4 +65,6 @@ Python 標準ライブラリの hashlib、json、sqlite3 と既存の Registry�
 
 `evaluation.candidate.CandidateFiles(registry).register(artifacts)` で登録し、`read(candidate_id)` で検証済みバイト列を得る。`deployment.provenance.CandidatePackages(registry).build(candidate_id, output_path, artifact_id, trial_id, registry)` はパッケージを生成し、その SHA-256 等を返す。`VerifiedDeploymentLedger` は通常の提出台帳と同じ `prepare` と `claim_send` を提供し、候補とパッケージを都度照合する。既存の `DeploymentLedger` 単体は照合できないため両操作を拒否する。
 
+2026-12-05 追記: 後続の採点証拠実装で、独立レビューの実体がまだ検証できないことを確認した。現在の `VerifiedDeploymentLedger` も `prepare` と `claim_send` を拒否する。合成テストではこの検査を明示的に置き換え、候補とパッケージの照合を引き続き検証する。
+
 2026-12-05 更新: 自己申告だけの旧経路を既定で拒否するよう判断を変更し、合成テストと統合テストの結果および残る限界を記した。

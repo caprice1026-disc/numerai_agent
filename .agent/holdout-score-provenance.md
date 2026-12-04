@@ -24,7 +24,7 @@ evaluation/holdout.py の finish は policy、review、metrics の構造と整�
 
 ## Outcomes & Retrospective
 
-合成の候補と逆方向の基準モデルを実際に評価し、基準との差が 0.1 を上回ることを確認した。どちらも合成の同じデータで作られた動作確認であり、モデルの将来成績は示さない。候補、基準、評価データの実体、採点コードと runtime の記録を、提出準備と送信開始で照合する。レビューの独立性、実データの時点整合性、採点処理と研究側の OS 権限の分離は未完成であり、本番提出の根拠にはならない。
+合成の候補と逆方向の基準モデルを実際に評価し、基準との差が 0.1 を上回ることを確認した。どちらも合成の同じデータで作られた動作確認であり、モデルの将来成績は示さない。候補、基準、評価データの実体、採点コードと runtime の記録を照合できる。レビューの独立性、実データの時点整合性、採点処理と研究側の OS 権限の分離は未完成であり、実際の準備と送信開始は拒否する。
 
 ## Context and Orientation
 
@@ -45,7 +45,7 @@ evaluation/candidate.py は候補を７種類の実ファイルに結び付け�
 
 ## Validation and Acceptance
 
-候補と基準の予測を実際に計算した場合に限り、提出前の採点証拠検査を通す。候補、データ、基準、スコアラーまたは評価結果が変更されれば検査は失敗する。既存の低水準台帳単体のテストは合成値を使って続けられる。全ての通常テストが成功する。
+候補と基準の予測を実際に計算した場合に限り、提出前の採点証拠検査を通す。候補、データ、基準、スコアラーまたは評価結果が変更されれば検査は失敗する。独立レビューが未検証のため本番用の準備と送信開始は常に拒否する。既存の低水準台帳単体のテストは合成値を使って続けられる。全ての通常テストが成功する。
 
 ## Idempotence and Recovery
 
@@ -59,6 +59,6 @@ SQLite の新しい表は追加のみとする。結果確定後に証拠保存�
 
 標準ライブラリ、pandas、LightGBM、既存の numerai-tools scorer と Registry を使う。基準モデルは `baseline_model`、評価データは protected の `holdout_dataset` として Registry に登録する。候補は既存の CandidateFiles から取得する。
 
-`HoldoutScoring(registry).configure(cohort_id, dataset_artifact_id, baseline_artifact_id)` を cohort 作成後、最初の照会予約前に呼ぶ。候補を予約・claim した後に `score_and_finish(query_id, policy, review)` を呼び、返された pass または fail を使う。採点証拠は同じ SQLite に追加され、`VerifiedDeploymentLedger` が照合する。runtime は候補のパッケージ化環境と一致する必要がある。
+`HoldoutScoring(registry).configure(cohort_id, dataset_artifact_id, baseline_artifact_id)` を cohort 作成後、最初の照会予約前に呼ぶ。候補を予約・claim した後に `score_and_finish(query_id, policy, review)` を呼び、返された pass または fail を使う。採点証拠は同じ SQLite に追加され、`VerifiedDeploymentLedger` が照合するが、独立reviewの実体を検証できないため準備と送信開始は拒否する。runtime は候補のパッケージ化環境と一致する必要がある。
 
-2026-12-05 更新: 事前固定の対象に採点コードと主要ライブラリ版を加え、合成データと全統合テストの結果、未完成の保護境界を記録した。
+2026-12-05 更新: 事前固定の対象に採点コードと主要ライブラリ版を加え、合成データと全統合テストの結果、未完成の保護境界を記録した。その後、独立reviewの実体が未検証のため、VerifiedDeploymentLedger は本番向けの準備と送信開始を拒否するよう変更した。合成テストだけがこの検査を明示的に置き換える。
