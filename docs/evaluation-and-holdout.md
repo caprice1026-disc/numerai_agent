@@ -240,6 +240,8 @@ PBOとDeflated Sharpe Ratioは、多数の候補から選ぶことによる見�
 
 特徴量専用の Docker 推論と、その出力を使う別の固定 scorer を合成データで試験し、`IsolatedHoldoutScoring` から照会台帳と採点証拠へ接続した。`HoldoutScoring` は同じプロセスで推論と採点を行う旧試作で、照合付き提出台帳ではその証拠を受け付けない。いずれも、研究者とホストの OS 権限分離や実 Holdout の未露出を証明していない。
 
+候補 ID に結び付けた新規 Reviewer session も合成候補で試験済み。Reviewer は限られた候補メタ情報のみを見て、データの時点整合性や Holdout の独立性の根拠が不足すると判定した。このレビューは本番用の独立レビューとしては扱わず、提出の停止を解除しない。
+
 ## 関連文書
 
 - [データ・評価指標](data-and-metrics.md)
