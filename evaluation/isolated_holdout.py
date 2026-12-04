@@ -1,0 +1,161 @@
+"""特徴量専用 Docker 推論を Holdout の試作台帳へ接続する。"""
+
+import hashlib
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+
+import pandas as pd
+
+from evaluation import holdout_scoring, scorer
+from evaluation.candidate import inference_spec
+from evaluation.holdout import HoldoutLedger
+from evaluation.holdout_scoring import HoldoutScoring, _digest
+from orchestrator import holdout_inference
+from registry.store import _json, _now
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _code_hashes():
+    return {name: _digest((ROOT / name).read_bytes()) for name in (
+        "orchestrator/holdout_inference.py", "orchestrator/holdout_inference_worker.py",
+        "orchestrator/container_runner.py", "deployment/predict.py", "evaluation/candidate.py",
+        "evaluation/isolated_holdout.py", "registry/store.py")}
+
+
+class IsolatedHoldoutScoring(HoldoutScoring):
+    def __init__(self, registry):
+        super().__init__(registry)
+        self.connection.execute("""CREATE TABLE IF NOT EXISTS holdout_isolation_config (
+            cohort_id TEXT PRIMARY KEY REFERENCES holdout_cohorts(cohort_id),
+            definition TEXT NOT NULL, created_at TEXT NOT NULL
+        )""")
+
+    def configure_isolation(self, cohort_id, image_id):
+        if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            raise ValueError("image must be an immutable local image ID")
+        definition = _json({"image_id": image_id, "code": _code_hashes()})
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if self.connection.execute("SELECT 1 FROM holdout_scoring_inputs WHERE cohort_id = ?", (cohort_id,)).fetchone() is None:
+                raise ValueError("holdout scoring inputs are not fixed")
+            row = self.connection.execute("SELECT definition FROM holdout_isolation_config WHERE cohort_id = ?", (cohort_id,)).fetchone()
+            if row is not None:
+                if row[0] != definition:
+                    raise ValueError("holdout isolation configuration already fixed")
+            else:
+                if self.connection.execute("SELECT 1 FROM holdout_queries WHERE cohort_id = ?", (cohort_id,)).fetchone():
+                    raise ValueError("holdout isolation must be fixed before any query")
+                self.connection.execute("INSERT INTO holdout_isolation_config VALUES (?, ?, ?)", (cohort_id, definition, _now()))
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def _isolation(self, cohort_id):
+        row = self.connection.execute("SELECT definition FROM holdout_isolation_config WHERE cohort_id = ?", (cohort_id,)).fetchone()
+        if row is None:
+            raise ValueError("holdout isolation is not fixed")
+        config = json.loads(row[0])
+        if config.get("code") != _code_hashes():
+            raise ValueError("holdout isolation code changed")
+        return config
+
+    def score_and_finish(self, query_id, policy, review):
+        raise ValueError("use score_and_finish_isolated for this scoring service")
+
+    def score_and_finish_isolated(self, query_id, policy, review, directory):
+        row = self.connection.execute("SELECT cohort_id, candidate_id, state, decision FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()
+        if row is None or row[2] not in ("running", "completed"):
+            raise ValueError("holdout query is not running or completed")
+        cohort_id, candidate_id, state, decision = row
+        existing = self.connection.execute("SELECT 1 FROM holdout_scoring_proofs WHERE query_id = ?", (query_id,)).fetchone()
+        if existing:
+            self.verify(query_id, candidate_id)
+            receipt = HoldoutLedger(self.registry).get_protected_receipt(query_id)
+            if receipt["policy"] != policy or receipt["review"] != review:
+                raise ValueError("completed query has a different policy or review")
+            return decision
+        if state != "running":
+            raise ValueError("completed query has no isolated scoring proof; reconciliation required")
+        config = self._isolation(cohort_id)
+        inputs, dataset_bytes, baseline = self._inputs(cohort_id)
+        cohort = json.loads(self.connection.execute("SELECT definition FROM holdout_cohorts WHERE cohort_id = ?", (cohort_id,)).fetchone()[0])
+        if inputs["dataset_sha256"] != cohort["dataset_sha256"]:
+            raise ValueError("holdout dataset does not match cohort")
+        contents = self.candidates.read(candidate_id)
+        features, runtime = inference_spec(contents, check_runtime=False)
+        data = pd.read_parquet(BytesIO(dataset_bytes))
+        keys = ["date", "numerai_ticker"]
+        target = cohort["target"]
+        if not data.columns.is_unique or not set(keys + [target]).issubset(data.columns):
+            raise ValueError("holdout dataset is missing keys or target")
+        trial_id = self.registry.get_artifact(inputs["dataset_id"])["trial_id"]
+        predictions, evidence = holdout_inference.run(self.registry, trial_id, query_id, config["image_id"], directory,
+                                                       data, contents["model"], baseline, features["features"],
+                                                       features["missing_features"], runtime)
+        targets = data[keys + [target]].rename(columns={target: "target"})
+        candidate = predictions[keys + ["candidate"]].rename(columns={"candidate": "prediction"})
+        baseline_predictions = predictions[keys + ["baseline"]].rename(columns={"baseline": "prediction"})
+        metrics = scorer.score(targets, candidate, baseline_predictions, policy["scorer_version"])
+        result = HoldoutLedger(self.registry).finish(query_id, policy, review, metrics)
+        artifact_id = "holdout-predictions:" + query_id
+        self.registry.register_artifact(artifact_id, trial_id, "holdout_predictions",
+                                        Path(directory).absolute() / "output/predictions.parquet", "protected")
+        artifact = self.registry.get_artifact(artifact_id)
+        if artifact["sha256"] != evidence["predictions_sha256"] or not self.registry.verify_artifact(artifact_id):
+            raise ValueError("isolated predictions hash mismatch")
+        receipt_hash = self.connection.execute("SELECT sha256 FROM holdout_receipts WHERE query_id = ?", (query_id,)).fetchone()[0]
+        proof = {"query_id": query_id, "candidate_id": candidate_id, "cohort_id": cohort_id, "inputs": inputs,
+                 "receipt_sha256": receipt_hash, "scorer_sha256": _digest(Path(scorer.__file__).read_bytes()),
+                 "runner_sha256": _digest(Path(holdout_scoring.__file__).read_bytes()),
+                 "isolation": config, "evidence": evidence, "predictions_artifact_id": artifact_id}
+        encoded = _json(proof)
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute("INSERT INTO holdout_scoring_proofs VALUES (?, ?, ?, ?)",
+                                    (query_id, encoded, hashlib.sha256(encoded.encode()).hexdigest(), _now()))
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+        return result
+
+    def verify(self, query_id, candidate_id):
+        super().verify(query_id, candidate_id)
+        proof = json.loads(self.connection.execute("SELECT proof FROM holdout_scoring_proofs WHERE query_id = ?", (query_id,)).fetchone()[0])
+        config = self._isolation(proof["cohort_id"])
+        evidence = proof.get("evidence")
+        if proof.get("isolation") != config or not isinstance(evidence, dict):
+            raise ValueError("isolated holdout evidence is missing or inconsistent")
+        artifact = self.registry.get_artifact(proof.get("predictions_artifact_id"))
+        if (artifact["kind"] != "holdout_predictions" or artifact["visibility"] != "protected"
+                or artifact["sha256"] != evidence.get("predictions_sha256")
+                or not self.registry.verify_artifact(proof["predictions_artifact_id"])):
+            raise ValueError("isolated predictions are missing or inconsistent")
+        attempt = self.registry.get_attempt(evidence.get("attempt_id"))
+        if (attempt["status"] != "succeeded" or attempt["result"] != evidence.get("runner")
+                or attempt["external_job_id"] != evidence.get("job_name")):
+            raise ValueError("isolated inference attempt is inconsistent")
+        hashes = evidence.get("input_sha256")
+        contents = self.candidates.read(candidate_id)
+        features, runtime = inference_spec(contents, check_runtime=False)
+        _, dataset, _ = self._inputs(proof["cohort_id"])
+        data = pd.read_parquet(BytesIO(dataset))
+        buffer = BytesIO()
+        data.loc[:, ["date", "numerai_ticker"] + features["features"]].to_parquet(buffer, index=False)
+        settings = json.dumps({"features": features["features"], "missing_features": features["missing_features"],
+                               "runtime": runtime}, sort_keys=True, separators=(",", ":")).encode()
+        if (not isinstance(hashes, dict) or hashes.get("candidate.txt") != _digest(contents["model"])
+                or hashes.get("baseline.txt") != proof["inputs"]["baseline_sha256"]
+                or hashes.get("predict.py") != config["code"]["deployment/predict.py"]
+                or hashes.get("worker.py") != config["code"]["orchestrator/holdout_inference_worker.py"]
+                or hashes.get("features.parquet") != _digest(buffer.getvalue())
+                or hashes.get("settings.json") != _digest(settings)):
+            raise ValueError("isolated inference input bindings are inconsistent")
+        receipt = self.connection.execute("SELECT receipt_json, sha256 FROM holdout_receipts WHERE query_id = ?", (query_id,)).fetchone()
+        if receipt is None or _digest(receipt[0].encode("utf-8")) != receipt[1] or receipt[1] != proof["receipt_sha256"]:
+            raise ValueError("holdout receipt is missing or inconsistent")

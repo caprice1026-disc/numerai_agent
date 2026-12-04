@@ -22,8 +22,9 @@ def _digest(content):
 
 
 def _runtime():
-    return {"python": f"{sys.version_info.major}.{sys.version_info.minor}", "lightgbm": lgb.__version__,
-            "pandas": pd.__version__, "numerai_tools": version("numerai-tools")}
+    return {"python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            "lightgbm": lgb.__version__, "pandas": pd.__version__, "numpy": version("numpy"),
+            "scipy": version("scipy"), "pyarrow": version("pyarrow"), "numerai_tools": version("numerai-tools")}
 
 
 class HoldoutScoring:

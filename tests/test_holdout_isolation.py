@@ -1,4 +1,7 @@
 import os
+import hashlib
+from importlib.metadata import version
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -9,6 +12,11 @@ import numpy as np
 import pandas as pd
 
 from evaluation.scorer import score
+from evaluation.candidate import CandidateFiles
+from evaluation.holdout import HoldoutLedger, policy_hash
+from evaluation.isolated_holdout import IsolatedHoldoutScoring
+from deployment import package, predict
+from deployment.provenance import VerifiedDeploymentLedger
 from orchestrator.holdout_inference import run
 from registry.store import Registry
 
@@ -59,6 +67,79 @@ class HoldoutIsolationTests(unittest.TestCase):
                     subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
                 except ValueError:
                     pass
+                registry.close()
+
+    def test_isolated_scoring_is_bound_to_ledger_and_frozen_inputs(self):
+        image = os.environ.get("NUMERAI_TOY_IMAGE", "numerai-toy-runner:local")
+        image_id = subprocess.check_output(["docker", "image", "inspect", image, "--format", "{{.Id}}"], text=True).strip()
+        x = pd.DataFrame({"feature_a": np.arange(80), "feature_b": np.arange(80)[::-1]})
+        parameters = {"objective": "regression", "verbosity": -1, "num_threads": 1, "min_data_in_leaf": 10}
+        candidate = lgb.train(parameters, lgb.Dataset(x, label=np.arange(80) / 79), num_boost_round=5)
+        baseline = lgb.train(parameters, lgb.Dataset(x, label=np.arange(80)[::-1] / 79), num_boost_round=5)
+        data = x.copy()
+        data.insert(0, "numerai_ticker", [f"s{i}" for i in range(80)])
+        data.insert(0, "date", ["2026-01-01"] * 80)
+        data["target_jupiter_60"] = np.arange(80) / 79
+        dependencies = {"python": "3.13", "lightgbm": "4.5.0", "cloudpickle": "3.1.2",
+                        "package_sha256": hashlib.sha256(Path(package.__file__).read_bytes()).hexdigest()}
+        components = {"model": candidate.model_to_string().encode(), "inference_code": Path(predict.__file__).read_bytes(),
+                      "features": json.dumps({"features": ["feature_a", "feature_b"], "missing_features": []}).encode(),
+                      "dependencies": json.dumps(dependencies).encode(),
+                      **{name: b'{"mode":"none"}' for name in ("preprocessing", "neutralization", "ensemble")}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry = Registry(root / "registry.sqlite")
+            registry.register_trial("synthetic", {"synthetic": True})
+            query = None
+            try:
+                holdout = HoldoutLedger(registry)
+                artifacts = {}
+                for name, content in components.items():
+                    path = root / ("component-" + name)
+                    path.write_bytes(content)
+                    registry.register_artifact(name, "synthetic", name, path, "research")
+                    artifacts[name] = name
+                candidate_id = CandidateFiles(registry).register(artifacts)
+                dataset = root / "dataset.parquet"
+                data.to_parquet(dataset, index=False)
+                model = root / "baseline.txt"
+                model.write_text(baseline.model_to_string(), encoding="utf-8")
+                registry.register_artifact("dataset", "synthetic", "holdout_dataset", dataset, "protected")
+                registry.register_artifact("baseline", "synthetic", "baseline_model", model, "research")
+                keys = [["2026-01-01", value] for value in sorted(data["numerai_ticker"])]
+                coverage = hashlib.sha256(json.dumps(keys, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+                policy = {"min_dates": 1, "min_mean_difference": 0.01, "min_yearly_difference": -0.1,
+                          "scorer_version": "synthetic-v1", "numerai_tools_version": version("numerai-tools")}
+                cohort = {"start": "2026-01-01", "end": "2026-01-01", "label_start": "2026-01-02",
+                          "label_end": "2026-04-01", "target": "target_jupiter_60", "dataset_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest(),
+                          "coverage_sha256": coverage, "policy_sha256": policy_hash(policy),
+                          "exposure_history_sha256": holdout.exposure_history_hash(), "max_queries": 1}
+                holdout.register_cohort("cohort", cohort)
+                scoring = IsolatedHoldoutScoring(registry)
+                scoring.configure("cohort", "dataset", "baseline")
+                scoring.configure_isolation("cohort", image_id)
+                query = holdout.reserve("cohort", candidate_id)
+                holdout.claim(query, "job")
+                review = {"candidate_id": candidate_id, "approved": True, "receipt_sha256": "f" * 64}
+                with self.assertRaisesRegex(ValueError, "use score_and_finish_isolated"):
+                    scoring.score_and_finish(query, policy, review)
+                self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
+                scoring.verify(query, candidate_id)
+                self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
+                with self.assertRaisesRegex(ValueError, "independent review evidence is not verified"):
+                    VerifiedDeploymentLedger(registry).prepare("request", "model", 1413, candidate_id, query,
+                                                               "d" * 64, {"synthetic": True})
+                predictions = root / "inference/output/predictions.parquet"
+                predictions.write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "predictions are missing or inconsistent"):
+                    scoring.verify(query, candidate_id)
+            finally:
+                if query is not None:
+                    try:
+                        name = registry.get_attempt("holdout-inference:" + query)["external_job_id"]
+                        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
+                    except ValueError:
+                        pass
                 registry.close()
 
 

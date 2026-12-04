@@ -9,7 +9,7 @@ from evaluation.holdout import COMPONENTS, freeze_candidate
 from registry.store import _json, _now
 
 
-def inference_spec(contents):
+def inference_spec(contents, *, check_runtime=True):
     """候補が現在の固定推論・パッケージ実装で扱える設定か検査する。"""
     import cloudpickle
     import lightgbm
@@ -33,9 +33,12 @@ def inference_spec(contents):
         raise ValueError("packaging code does not match candidate")
     versions = {"python": f"{sys.version_info.major}.{sys.version_info.minor}",
                 "lightgbm": lightgbm.__version__, "cloudpickle": cloudpickle.__version__}
-    if {name: runtime[name] for name in versions} != versions:
+    requested = {name: runtime[name] for name in versions}
+    if any(not isinstance(value, str) or not value for value in requested.values()):
+        raise ValueError("candidate runtime versions are invalid")
+    if check_runtime and requested != versions:
         raise ValueError("runtime does not match candidate")
-    return features, versions
+    return features, requested
 
 
 class CandidateFiles:

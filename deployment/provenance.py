@@ -5,7 +5,7 @@ import hashlib
 from deployment import package
 from deployment.ledger import DeploymentLedger
 from evaluation.candidate import CandidateFiles, inference_spec
-from evaluation.holdout_scoring import HoldoutScoring
+from evaluation.isolated_holdout import IsolatedHoldoutScoring
 from registry.store import _now
 
 
@@ -67,7 +67,7 @@ class VerifiedDeploymentLedger(DeploymentLedger):
         super().__init__(registry)
         self.registry = registry
         self.packages = CandidatePackages(registry)
-        self.scoring = HoldoutScoring(registry)
+        self.scoring = IsolatedHoldoutScoring(registry)
 
     def _check_holdout(self, candidate_id, query_id):
         super()._check_holdout(candidate_id, query_id)

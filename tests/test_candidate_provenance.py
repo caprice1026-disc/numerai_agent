@@ -24,6 +24,10 @@ from registry.store import Registry
 class SyntheticVerifiedDeploymentLedger(VerifiedDeploymentLedger):
     """採点・成果物の照合を合成レビューで試す。実提出には使わない。"""
 
+    def __init__(self, registry):
+        super().__init__(registry)
+        self.scoring = HoldoutScoring(registry)
+
     def _check_review(self, candidate_id, query_id):
         pass
 
@@ -112,7 +116,7 @@ class CandidateProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "provenance is unverified"):
             DeploymentLedger(self.registry).prepare("legacy", "model", 1413, self.candidate, query,
                                                     result["package_sha256"], {"runtime": "test"})
-        with self.assertRaisesRegex(ValueError, "independent review evidence is not verified"):
+        with self.assertRaisesRegex(ValueError, "holdout isolation is not fixed"):
             VerifiedDeploymentLedger(self.registry).prepare("unreviewed", "model", 1413, self.candidate, query,
                                                             result["package_sha256"], {"runtime": "test"})
         ledger = SyntheticVerifiedDeploymentLedger(self.registry)
