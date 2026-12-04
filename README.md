@@ -1,2 +1,48 @@
-# Dev_template
-開発を行う際の自分用のテンプレート
+# numerai_agent
+
+Numerai向けの自己改善ML研究エージェント。Pythonが実験・予算・評価・昇格を管理し、Codexが仮説の提案、実装、結果の分析を担う。
+
+**現在は調査・設計文書とディレクトリの雛形を整備した段階。学習、評価サービス、SDK接続、提出処理は未実装。** 文書中の設定例は実行確認済みの完成コードではない。
+
+## 採用した方針
+
+| 項目 | 方針 |
+|---|---|
+| エージェント | Python Codex SDK + Research / Builder / Evaluatorの3役のサブエージェント + 新規セッションのReviewer |
+| 最初のモデル・目的関数 | 小さなLightGBM + 日付別Numerai Corr。同じ期間・銘柄・分割で固定baselineと比較 |
+| 評価・運用 | 数値計算、状態遷移、予算、アクセス制御、昇格条件は通常のPythonプログラム |
+| 実験履歴 | 成功・失敗・中断・不採用を含む全実験とモデル系譜をRegistryへ保存 |
+| 過学習対策 | Training / Research Validation / Sealed Holdout / Liveの4段階。時点整合性、purge、照会制限、試行履歴を管理 |
+| 記憶 | 個別実験のdigest、再利用できる教訓、元の証拠を別々に保持。Codex Skillsとも区別 |
+| 先行研究 | autoresearchの簡潔さ、RD-Agentの金融研究ループ、MLEvolverの記憶管理を取り入れる |
+| 将来の拡張 | Meta-Researchも独立したCodexセッション。固定評価・権限・予算は自己変更の対象外 |
+
+上の内容はユーザーが選択した設計方針。詳細な数値・期間・依存バージョンは[未確定事項](docs/open-questions.md)で管理する。
+
+## 最初に読む文書
+
+1. [文書一覧](docs/README.md) — 全体の案内。
+2. [プロジェクトの目的と範囲](docs/project-scope.md) — 何を作るか、今回どこまで準備したか。
+3. [全体アーキテクチャ](docs/architecture.md) — 責務、情報の流れ、実行境界。
+4. [データと評価指標](docs/data-and-metrics.md) / [評価とHoldout](docs/evaluation-and-holdout.md) — 最初の比較と漏洩防止。
+5. [実装計画](docs/implementation-plan.md) — 着手順と各段階の完了条件。
+
+既存のやり取りをどこへ整理したかは[会話の内容と文書の対応表](docs/conversation-coverage.md)を参照。設計の根拠は[先行研究](docs/research/related-work.md)、[出典一覧](docs/sources.md)、[当日の調査記録](docs/research/2026-12-05-implementation-research.md)に残す。
+
+## 構成図
+
+ユーザーが提示した構成図。図の「Evaluator」は固定Python評価器を表す。3役目のEvaluator Agentは、その評価結果を解釈する役割として別に置く。
+
+![研究エージェントの構成図](docs/assets/architecture-reference.png)
+
+Registryは図の処理段階に到達した時だけでなく、実験計画の登録時から全段階のイベントを保存する。各ブロックと実装先の対応は[リポジトリ構成](docs/repository-layout.md)に記載。
+
+## 実装を始めるとき
+
+[AGENTS.md](AGENTS.md)と[program.md](program.md)を読み、[Phase 0](docs/implementation-plan.md#phase-0-仕様と実行環境の固定)から進める。最初にSDKの小さな疎通、データ契約、固定scorer、再現可能なbaselineを成立させる。
+
+既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。
+
+学習データ、モデル重み、APIキー、SQLite実体、保護対象の評価結果はGitに入れない。研究環境とHoldout・Deploymentのアクセス境界は、実際の実行基盤で実装する。ディレクトリ名やエージェントへの文章だけでは権限は分離されない。
+
+文書の基準日：**2026-12-05（日本時間）**。変化する外部仕様は、実装時に採用バージョンと実応答を固定・確認する。
