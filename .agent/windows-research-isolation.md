@@ -39,4 +39,6 @@ Codex 0.174.0、MXCで架空データを用いたSDKモデル生成commandは、
 
 追試では、許可領域内の架空ファイルの `apply_patch` が実際に成功したことを `fileChange` とファイル内容で確認した。その後の `../` を使う領域外の架空ファイルの編集は、モデルが呼び出しを見送り、領域外ファイルは元のままだった。要求自体が tool に到達していないため、領域外編集を sandbox が阻止するとは結論できない。結果は `runs/patch-boundary-20261205-v2/report.json` に記録した。観測 token 数の下限は 44,458 であり、設定した native limit 25,000 と単純比較できる総使用量の上限ではない。外部 canary は試験後に削除した。
 
+SDK 同梱の `codex-cli 0.174.0` の feature 一覧では `apply_patch_freeform` は removed と表示され、編集経路自体を無効化する flag は確認できなかった。[上流の設定要望](https://github.com/openai/codex/issues/8161) も編集 tool とコマンドの両方を無効化する設定の必要性を挙げ、not planned で閉じられている。これらは将来の全版に設定がないことや、現在の sandbox が破られることの証明ではない。領域外への実際の tool 要求の受入試験は引き続き必要である。
+
 `orchestrator.windows_research_sandbox.synthetic_test_session` は新規workspaceの通常ファイル・hash・hardlink数を検査し、SDK起動時に環境・アクセス・Docker pipeのcanaryを実行する。これは実Holdoutや本番credentialの分離を保証するAPIではない。テストでSDK終了時に未closeのstreamに関するResourceWarningを観測した。
