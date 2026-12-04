@@ -10,7 +10,7 @@ import pandas as pd
 
 from evaluation import holdout_scoring, scorer
 from evaluation.candidate import inference_spec
-from evaluation.holdout import HoldoutLedger
+from evaluation.holdout import HoldoutLedger, _hash, policy_hash
 from evaluation.holdout_scoring import HoldoutScoring, _digest
 from orchestrator import holdout_inference
 from registry.store import _json, _now
@@ -32,6 +32,13 @@ class IsolatedHoldoutScoring(HoldoutScoring):
         self.connection.execute("""CREATE TABLE IF NOT EXISTS holdout_isolation_config (
             cohort_id TEXT PRIMARY KEY REFERENCES holdout_cohorts(cohort_id),
             definition TEXT NOT NULL, created_at TEXT NOT NULL
+        )""")
+        self.connection.execute("""CREATE TABLE IF NOT EXISTS holdout_inference_checkpoints (
+            query_id TEXT PRIMARY KEY REFERENCES holdout_queries(query_id),
+            evidence TEXT NOT NULL, sha256 TEXT NOT NULL, created_at TEXT NOT NULL
+        )""")
+        self.connection.execute("""CREATE TABLE IF NOT EXISTS holdout_inference_starts (
+            query_id TEXT PRIMARY KEY REFERENCES holdout_queries(query_id), created_at TEXT NOT NULL
         )""")
 
     def configure_isolation(self, cohort_id, image_id):
@@ -74,18 +81,23 @@ class IsolatedHoldoutScoring(HoldoutScoring):
         cohort_id, candidate_id, state, decision = row
         existing = self.connection.execute("SELECT 1 FROM holdout_scoring_proofs WHERE query_id = ?", (query_id,)).fetchone()
         if existing:
+            if state != "completed" or decision not in ("pass", "fail"):
+                raise ValueError("scoring proof does not match query state")
             self.verify(query_id, candidate_id)
             receipt = HoldoutLedger(self.registry).get_protected_receipt(query_id)
             if receipt["policy"] != policy or receipt["review"] != review:
                 raise ValueError("completed query has a different policy or review")
             return decision
-        if state != "running":
-            raise ValueError("completed query has no isolated scoring proof; reconciliation required")
         config = self._isolation(cohort_id)
         inputs, dataset_bytes, baseline = self._inputs(cohort_id)
         cohort = json.loads(self.connection.execute("SELECT definition FROM holdout_cohorts WHERE cohort_id = ?", (cohort_id,)).fetchone()[0])
         if inputs["dataset_sha256"] != cohort["dataset_sha256"]:
             raise ValueError("holdout dataset does not match cohort")
+        if policy_hash(policy) != cohort["policy_sha256"]:
+            raise ValueError("promotion policy does not match the frozen cohort")
+        if (not isinstance(review, dict) or review.get("candidate_id") != candidate_id
+                or type(review.get("approved")) is not bool or not _hash(review.get("receipt_sha256"))):
+            raise ValueError("independent review receipt is incomplete")
         contents = self.candidates.read(candidate_id)
         features, runtime = inference_spec(contents, check_runtime=False)
         data = pd.read_parquet(BytesIO(dataset_bytes))
@@ -94,9 +106,48 @@ class IsolatedHoldoutScoring(HoldoutScoring):
         if not data.columns.is_unique or not set(keys + [target]).issubset(data.columns):
             raise ValueError("holdout dataset is missing keys or target")
         trial_id = self.registry.get_artifact(inputs["dataset_id"])["trial_id"]
+        holdout = HoldoutLedger(self.registry)
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if self.connection.execute("SELECT 1 FROM holdout_invalidated WHERE cohort_id = ?", (cohort_id,)).fetchone():
+                raise ValueError("cohort is invalidated by known exposure")
+            if not holdout._history_verified(cohort_id, cohort):
+                raise ValueError("cohort exposure history is unverified")
+            checkpoint = self.connection.execute("SELECT evidence, sha256 FROM holdout_inference_checkpoints WHERE query_id = ?", (query_id,)).fetchone()
+            prior_attempt = self.connection.execute("SELECT status FROM attempts WHERE attempt_id = ?", ("holdout-inference:" + query_id,)).fetchone()
+            if checkpoint is not None:
+                if (_digest(checkpoint[0].encode("utf-8")) != checkpoint[1] or prior_attempt != ("succeeded",)):
+                    raise ValueError("inference checkpoint is inconsistent")
+            else:
+                prior_start = self.connection.execute("SELECT 1 FROM holdout_inference_starts WHERE query_id = ?", (query_id,)).fetchone()
+                current = self.connection.execute("SELECT state, candidate_id FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()
+                if current != ("running", candidate_id) or prior_attempt is not None or prior_start is not None:
+                    raise ValueError("inference has no checkpoint; manual reconciliation required")
+                self.connection.execute("INSERT INTO holdout_inference_starts VALUES (?, ?)", (query_id, _now()))
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
         predictions, evidence = holdout_inference.run(self.registry, trial_id, query_id, config["image_id"], directory,
                                                        data, contents["model"], baseline, features["features"],
                                                        features["missing_features"], runtime)
+        evidence_json = _json(evidence)
+        evidence_sha256 = _digest(evidence_json.encode("utf-8"))
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing_checkpoint = self.connection.execute("SELECT evidence, sha256 FROM holdout_inference_checkpoints WHERE query_id = ?", (query_id,)).fetchone()
+            if existing_checkpoint is not None and existing_checkpoint != (evidence_json, evidence_sha256):
+                raise ValueError("inference checkpoint differs from existing output")
+            if existing_checkpoint is None:
+                current = self.connection.execute("SELECT state, candidate_id FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()
+                if current != ("running", candidate_id):
+                    raise ValueError("query changed before inference checkpoint")
+                self.connection.execute("INSERT INTO holdout_inference_checkpoints VALUES (?, ?, ?, ?)",
+                                        (query_id, evidence_json, evidence_sha256, _now()))
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
         targets = data[keys + [target]].rename(columns={target: "target"})
         candidate = predictions[keys + ["candidate"]].rename(columns={"candidate": "prediction"})
         baseline_predictions = predictions[keys + ["baseline"]].rename(columns={"baseline": "prediction"})
@@ -116,8 +167,12 @@ class IsolatedHoldoutScoring(HoldoutScoring):
         encoded = _json(proof)
         self.connection.execute("BEGIN IMMEDIATE")
         try:
-            self.connection.execute("INSERT INTO holdout_scoring_proofs VALUES (?, ?, ?, ?)",
-                                    (query_id, encoded, hashlib.sha256(encoded.encode()).hexdigest(), _now()))
+            digest = hashlib.sha256(encoded.encode()).hexdigest()
+            existing_proof = self.connection.execute("SELECT proof, sha256 FROM holdout_scoring_proofs WHERE query_id = ?", (query_id,)).fetchone()
+            if existing_proof is not None and existing_proof != (encoded, digest):
+                raise ValueError("holdout scoring proof already differs")
+            self.connection.execute("INSERT OR IGNORE INTO holdout_scoring_proofs VALUES (?, ?, ?, ?)",
+                                    (query_id, encoded, digest, _now()))
             self.connection.execute("COMMIT")
         except Exception:
             self.connection.execute("ROLLBACK")
@@ -127,10 +182,17 @@ class IsolatedHoldoutScoring(HoldoutScoring):
     def verify(self, query_id, candidate_id):
         super().verify(query_id, candidate_id)
         proof = json.loads(self.connection.execute("SELECT proof FROM holdout_scoring_proofs WHERE query_id = ?", (query_id,)).fetchone()[0])
+        query = self.connection.execute("SELECT state, decision FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()
+        if query is None or query[0] != "completed" or query[1] not in ("pass", "fail"):
+            raise ValueError("scoring proof does not match query state")
         config = self._isolation(proof["cohort_id"])
         evidence = proof.get("evidence")
         if proof.get("isolation") != config or not isinstance(evidence, dict):
             raise ValueError("isolated holdout evidence is missing or inconsistent")
+        checkpoint = self.connection.execute("SELECT evidence, sha256 FROM holdout_inference_checkpoints WHERE query_id = ?", (query_id,)).fetchone()
+        if (checkpoint is None or _digest(checkpoint[0].encode("utf-8")) != checkpoint[1]
+                or json.loads(checkpoint[0]) != evidence):
+            raise ValueError("inference checkpoint is missing or inconsistent")
         artifact = self.registry.get_artifact(proof.get("predictions_artifact_id"))
         if (artifact["kind"] != "holdout_predictions" or artifact["visibility"] != "protected"
                 or artifact["sha256"] != evidence.get("predictions_sha256")

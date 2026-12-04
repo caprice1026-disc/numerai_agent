@@ -46,6 +46,17 @@ class HoldoutIsolationTests(unittest.TestCase):
                     run(registry, "synthetic", "invalid", image_id, root / "invalid", data,
                         candidate.model_to_string().encode(), baseline.model_to_string().encode(),
                         ["target_jupiter_60"], [], runtime)
+                unsafe = root / "unsafe"
+                (unsafe / "input").mkdir(parents=True)
+                (unsafe / "output").mkdir()
+                existing = unsafe / "output/predictions.parquet"
+                existing.write_bytes(b"preserve")
+                with self.assertRaisesRegex(ValueError, "output exists before"):
+                    run(registry, "synthetic", "unsafe", image_id, unsafe, data,
+                        candidate.model_to_string().encode(), baseline.model_to_string().encode(), features, [], runtime)
+                self.assertEqual(existing.read_bytes(), b"preserve")
+                with self.assertRaisesRegex(ValueError, "unknown attempt"):
+                    registry.get_attempt("holdout-inference:unsafe")
                 predictions, evidence = run(registry, "synthetic", "query", image_id, root / "job", data,
                                             candidate.model_to_string().encode(), baseline.model_to_string().encode(),
                                             features, [], runtime)
@@ -123,16 +134,38 @@ class HoldoutIsolationTests(unittest.TestCase):
                 review = {"candidate_id": candidate_id, "approved": True, "receipt_sha256": "f" * 64}
                 with self.assertRaisesRegex(ValueError, "use score_and_finish_isolated"):
                     scoring.score_and_finish(query, policy, review)
+                with self.assertRaisesRegex(ValueError, "policy does not match"):
+                    scoring.score_and_finish_isolated(query, dict(policy, min_dates=2), review, root / "inference")
+                self.assertIsNone(registry.connection.execute("SELECT 1 FROM holdout_inference_starts WHERE query_id = ?", (query,)).fetchone())
                 self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
                 scoring.verify(query, candidate_id)
+                self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
+                attempt = registry.get_attempt("holdout-inference:" + query)
+                registry.connection.execute("DELETE FROM holdout_scoring_proofs WHERE query_id = ?", (query,))
+                self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
+                self.assertEqual(registry.get_attempt("holdout-inference:" + query), attempt)
+                registry.connection.execute("DELETE FROM holdout_scoring_proofs WHERE query_id = ?", (query,))
+                predictions = root / "inference/output/predictions.parquet"
+                original_predictions = predictions.read_bytes()
+                changed = pd.read_parquet(predictions)
+                changed.loc[0, "candidate"] = 0.123456789
+                changed.to_parquet(predictions, index=False)
+                with self.assertRaisesRegex(ValueError, "checkpoint differs"):
+                    scoring.score_and_finish_isolated(query, policy, review, root / "inference")
+                predictions.write_bytes(original_predictions)
                 self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
                 with self.assertRaisesRegex(ValueError, "independent review evidence is not verified"):
                     VerifiedDeploymentLedger(registry).prepare("request", "model", 1413, candidate_id, query,
                                                                "d" * 64, {"synthetic": True})
-                predictions = root / "inference/output/predictions.parquet"
                 predictions.write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "predictions are missing or inconsistent"):
                     scoring.verify(query, candidate_id)
+                predictions.write_bytes(original_predictions)
+                registry.connection.execute("DELETE FROM holdout_scoring_proofs WHERE query_id = ?", (query,))
+                registry.connection.execute("DELETE FROM holdout_inference_checkpoints WHERE query_id = ?", (query,))
+                with self.assertRaisesRegex(ValueError, "manual reconciliation"):
+                    scoring.score_and_finish_isolated(query, policy, review, root / "inference")
+                self.assertEqual(registry.get_attempt("holdout-inference:" + query), attempt)
             finally:
                 if query is not None:
                     try:

@@ -4,6 +4,7 @@ import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
+import stat
 
 import pandas as pd
 
@@ -33,10 +34,19 @@ def run(registry, trial_id, query_id, image_id, directory, data, candidate, base
             or any(not isinstance(value, str) or not value for value in runtime.values())):
         raise ValueError("invalid inference runtime")
     root = Path(directory).absolute()
-    root.mkdir(parents=False, exist_ok=False)
+    root.mkdir(parents=False, exist_ok=True)
     inputs, outputs = root / "input", root / "output"
-    inputs.mkdir()
-    outputs.mkdir()
+    if (root.is_symlink() or not root.is_dir()
+            or getattr(root.lstat(), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+        raise ValueError("inference directory is not a normal directory")
+    if {path.name for path in root.iterdir()} - {"input", "output"}:
+        raise ValueError("inference directory contains unexpected files")
+    for directory_path in (inputs, outputs):
+        directory_path.mkdir(exist_ok=True)
+        info = directory_path.lstat()
+        if (directory_path.is_symlink() or not directory_path.is_dir()
+                or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+            raise ValueError("inference subdirectory is not a normal directory")
     buffer = BytesIO()
     data.loc[:, keys + features].to_parquet(buffer, index=False)
     contents = {"features.parquet": buffer.getvalue(), "candidate.txt": candidate, "baseline.txt": baseline,
@@ -44,17 +54,39 @@ def run(registry, trial_id, query_id, image_id, directory, data, candidate, base
                 "predict.py": (ROOT / "deployment/predict.py").read_bytes(),
                 "settings.json": json.dumps({"features": features, "missing_features": missing_features,
                                              "runtime": runtime}, sort_keys=True, separators=(",", ":")).encode()}
-    for name, content in contents.items():
-        (inputs / name).write_bytes(content)
-    name = "numerai-holdout-" + hashlib.sha256((str(root) + "\0" + query_id).encode()).hexdigest()[:24]
+    if {path.name for path in inputs.iterdir()} - set(contents):
+        raise ValueError("inference input contains unexpected files")
+    output_names = {path.name for path in outputs.iterdir()}
+    if output_names - {"predictions.parquet"}:
+        raise ValueError("inference output contains unexpected files")
     attempt_id = "holdout-inference:" + query_id
+    try:
+        previous = registry.get_attempt(attempt_id)
+    except ValueError:
+        previous = None
+    if output_names and (previous is None or previous["status"] != "succeeded"):
+        raise ValueError("inference output exists before a successful attempt")
+    for name, content in contents.items():
+        path = inputs / name
+        if path.exists() or path.is_symlink():
+            info = path.lstat()
+            if (path.is_symlink() or not path.is_file() or info.st_nlink != 1
+                    or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                    or path.read_bytes() != content):
+                raise ValueError("existing inference input differs")
+        else:
+            with path.open("xb") as stream:
+                stream.write(content)
+    name = "numerai-holdout-" + hashlib.sha256((str(root) + "\0" + query_id).encode()).hexdigest()[:24]
     registry.reserve_attempt(attempt_id, attempt_id, trial_id, "holdout-inference", name)
     result = execute(registry, attempt_id, image_id, inputs, outputs, ["python", "/input/worker.py"],
                      1, 2048, 90, enforce_deadline=True, trusted_image_ids=[image_id])
     if result["exit_code"] != 0 or result["timed_out"]:
         raise RuntimeError("feature-only inference failed")
     path = outputs / "predictions.parquet"
-    if (path.is_symlink() or not path.is_file() or {item.name for item in outputs.iterdir()} != {path.name}):
+    if (path.is_symlink() or not path.is_file() or path.lstat().st_nlink != 1
+            or getattr(path.lstat(), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            or {item.name for item in outputs.iterdir()} != {path.name}):
         raise ValueError("inference output is missing or unexpected")
     payload = path.read_bytes()
     predictions = pd.read_parquet(BytesIO(payload))
