@@ -1,0 +1,24 @@
+{
+  "dataset_snapshot": "",
+  "target": "target_jupiter_60",
+  "feature_set": "small",
+  "split_version": "",
+  "scorer_version": "",
+  "baseline_version": "",
+  "runtime_version": "",
+  "model_change_scope": "",
+  "start_date": "",
+  "end_date": "",
+  "seed": null,
+  "budget": {
+    "cpu_cores": null,
+    "ram_mb": null,
+    "max_trials": null,
+    "wall_clock_seconds": null,
+    "llm_tokens": null,
+    "concurrent_jobs": 1,
+    "max_repairs": null,
+    "holdout_queries": null,
+    "baseline_seconds": null
+  }
+}
