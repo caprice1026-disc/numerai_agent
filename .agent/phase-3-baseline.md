@@ -48,8 +48,12 @@
 
 Windowsの合成データで同じ入力とseedによる2回の予測は完全一致した。固定50回の学習と単一スレッド、非定数の予測、経過時間、プロセス開始以来のpeak working setを確認した。このpeak値は学習処理だけに限定したメモリではない。最初のWindows試験ではprocess handleの型指定不足でメモリ取得に失敗したため、Win32 APIの引数・戻り型を明示して再試験した。
 
+実データの形式確認として、hashを固定したtrain先頭row groupの数値feature 100個で50日・147292行を学習し、別の1日・3965行を予測した。2回の最大予測差は0、学習と予測にそれぞれ約2.74秒、2.55秒、process全体のpeakは634580992 bytesだった。`feature_country` は文字列のため対象から除外した。再実行は `python -m orchestrator.data_smoke`。これは読み込みと再現性の試験であり、当時のlabel公開時刻を検証したfoldや成績ではない。Phase 2の受入条件は引き続き未達。
+
 ## インターフェースと依存
 
 `models.baseline.train_predict` は学習と予測のDataFrame、順序付き特徴量名、target名、seedを受け取り、予測表、保存可能なLightGBMモデル、時間・資源記録を返す。`lightgbm==4.7.0` とpandasを使用する。
 
 変更記録（2026-12-05）: 合成データ試験とWindowsメモリ計測の修正を記録した。
+
+変更記録（2026-12-05）: 実データ断片の形式と再現性のsmoke結果を追加した。
