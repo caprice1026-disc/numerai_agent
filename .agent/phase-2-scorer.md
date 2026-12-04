@@ -61,6 +61,10 @@ trainの最初のrow groupからキー、Jupiter 60、数値smallの100列を取
 
 `contracts.dataset.load_snapshot` でこの部分snapshotのhash、列順、型、キーを検証し、200,395行とtargetの欠損0件を確認した。この部分snapshotのsmall数値列は欠損を許可しないpolicyで通過した。実キャンペーンで使うpolicyと対象全体は未固定。
 
+2026-12-05の公式APIでは、`dataset` にround 1380、1400、1413を指定しても、v6 trainとvalidationはそれぞれ同じobject path・ETagで更新時刻は2026-12-04だった。旧round指定だけでは当時のsnapshotと判断できない。対照的にliveはroundごとに異なるpathとETagで、更新時刻はそれぞれ2026-10-20 12:29 UTC、2026-11-17 13:06 UTC、2026-12-04 12:50 UTCだった。APIが現在返す値の観察であり、過去のlabel公開時刻の証明にはならない。`round_num` の引数は[NumerAPI公式実装](https://github.com/numerai/numerapi/blob/master/numerapi/base_api.py)を参照。
+
+round 1413 liveを保存し、全ファイルSHA-256 `0fdbd5528a023c9f6fe296a83ac98a5e18e0510004c49184bf20c8a7eb69596f`、7026行、target各列が全行nullであることをmetadataで確認した。実データ予測の技術試験は `real-live-baseline.md` に記録した。
+
 ## インターフェースと依存
 
 `evaluation.scorer.score(targets, candidate, baseline, spec_version)` はpandas DataFrameを受け取りJSON互換の辞書を返す。各表は `date`、`numerai_ticker` とそれぞれ `target`、`prediction` を持つ。`numerai-tools==0.4.3` と固定されたnumpy、pandas、scipyを `requirements.lock` から導入する。
