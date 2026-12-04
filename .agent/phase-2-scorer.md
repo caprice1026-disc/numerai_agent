@@ -10,7 +10,7 @@
 
 - [x] (2026-12-05) 採点と時間分割の設計文書、採用した公式関数の署名と実装を確認した。
 - [x] (2026-12-05) 固定scorerと異常入力の試験を実装した。
-- [ ] 明示時刻に基づくfoldの分割と日付単位の除外理由を実装した。残りはdataset契約、foldの対象キーhashを含む完全なmanifest。
+- [ ] 明示時刻に基づくfoldの分割、日付単位の除外理由、snapshotと明示的な欠損policyの検証を実装した。残りは採用するpolicyとfoldの対象キーhashを含む完全なmanifest。
 - [ ] 実データschemaとlabel時刻を確認し、研究側から保護期間へ到達できない実行境界を実証する。
 
 ## 発見
@@ -51,7 +51,13 @@ scorerは外部状態を変更せず同じ入力を何度でも評価できる�
 
 分割器は合成データでラベルの未公開と期間重複を除外し、同日の別銘柄を同じ評価区間に置いた。日時の正規化後の重複も拒否した。評価targetの欠損は自動除外せずscorerで拒否する。公式の実データから利用可能時刻を導く規則と保護境界は未検証。
 
-NumerAPIの一覧に `v6.0/features.json`、`v6.0/train.parquet`、`v6.0/validation.parquet` が存在した。取得した特徴量定義のSHA-256は `ee6c00bc9d5cb78aaab986630138512945301a3c588865ad61da5d0dea5ff634`、smallは101列で `feature_country` を含み、allは1040列、`target_jupiter_60` の記述があった。trainのParquet metadataは4,329,443行、22 row groupで、`date` と `numerai_ticker` と `feature_country` はstring、`target_jupiter_60` はfloat、`feature_intelligence_1` はint8だった。他のsmall列とtarget公開時刻はまだ確認していない。
+NumerAPIの一覧に `v6.0/features.json`、`v6.0/train.parquet`、`v6.0/validation.parquet` が存在した。取得した特徴量定義のSHA-256は `ee6c00bc9d5cb78aaab986630138512945301a3c588865ad61da5d0dea5ff634`、smallは101列で `feature_country` を含み、allは1040列、`target_jupiter_60` の記述があった。trainのParquet metadataは4,329,443行、22 row groupで、`date` と `numerai_ticker` と `feature_country` はstring、`target_jupiter_60` はfloat、`feature_intelligence_1` はint8だった。target公開時刻はまだ確認していない。
+
+同じtrain metadataを再照合したところ、smallの101列はint8が100列、stringの `feature_country` が1列だった。最初のrow groupの日付範囲は2003-01-03〜2004-03-19、最後は2018-10-19〜2018-12-28。これはファイル全体のhashやlabel利用可能時刻を確認したものではない。
+
+trainの最初のrow groupからキー、Jupiter 60、数値smallの100列を取り出し、`data/metadata/train-row-group-0.parquet` にローカル保存した。200,395行、103列、SHA-256は `c04e759ef10d37e888fcbcc10ca4ab01b2900062eec5f0c1325c22c651b6fef6`。これは部分snapshotのhashであり、元ファイル全体のhashではない。labelの公開時刻が未確定のため研究評価には使っていない。
+
+`contracts.dataset.load_snapshot` でこの部分snapshotのhash、列順、型、キーを検証し、200,395行とtargetの欠損0件を確認した。この部分snapshotのsmall数値列は欠損を許可しないpolicyで通過した。実キャンペーンで使うpolicyと対象全体は未固定。
 
 ## インターフェースと依存
 
@@ -62,3 +68,5 @@ NumerAPIの一覧に `v6.0/features.json`、`v6.0/train.parquet`、`v6.0/validat
 変更記録（2026-12-05）: 時点指定の分割器とその制限を追記した。
 
 変更記録（2026-12-05）: 実際のデータ一覧と取得した特徴量定義のhashを記録した。
+
+変更記録（2026-12-05）: 学習用部分snapshotの取得と基本契約の検証を記録した。

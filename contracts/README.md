@@ -1,6 +1,6 @@
 # 処理契約
 
-状態：ディレクトリ雛形。実装はこれから。
+状態：snapshotのhash、列順、型、日付・銘柄キーと明示された特徴量欠損policyを検証する読み込み処理を実装済み。実campaignでのpolicy選択と他の処理契約は未実装。
 
 Hypothesis、Experiment、Metrics、Review、Digest、Lesson、PromotionDecision等のschemaを置く。
 
