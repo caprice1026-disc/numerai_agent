@@ -1,8 +1,9 @@
 """提出要求とremote照合の状態を重複なく保存する。"""
 
 import json
+import hashlib
 
-from evaluation.holdout import _hash
+from evaluation.holdout import _hash, evaluate_gate
 from registry.store import _identifier, _json, _now
 
 
@@ -27,12 +28,26 @@ class DeploymentLedger:
 
     def _check_holdout(self, candidate_id, query_id):
         row = self.connection.execute(
-            "SELECT q.candidate_id, q.state, q.decision, c.definition, i.exposure_id, q.cohort_id "
+            "SELECT q.candidate_id, q.state, q.decision, c.definition, i.exposure_id, q.cohort_id, q.receipt_sha256 "
             "FROM holdout_queries q JOIN holdout_cohorts c ON c.cohort_id = q.cohort_id "
             "LEFT JOIN holdout_invalidated i ON i.cohort_id = c.cohort_id WHERE q.query_id = ?", (query_id,)
         ).fetchone()
         if row is None or row[:3] != (candidate_id, "completed", "pass") or row[4] is not None:
             raise ValueError("candidate has no matching passed holdout")
+        receipt = self.connection.execute("SELECT receipt_json, sha256 FROM holdout_receipts WHERE query_id = ?", (query_id,)).fetchone()
+        if (receipt is None or receipt[1] != row[6]
+                or hashlib.sha256(receipt[0].encode("utf-8")).hexdigest() != receipt[1]):
+            raise ValueError("holdout receipt is missing or inconsistent")
+        try:
+            proof = json.loads(receipt[0])
+            cohort = json.loads(row[3])
+            if (set(proof) != {"query_id", "candidate_id", "cohort", "policy", "review", "metrics", "decision"}
+                    or proof["query_id"] != query_id or proof["candidate_id"] != candidate_id
+                    or proof["cohort"] != cohort or proof["decision"] != "pass"
+                    or evaluate_gate(cohort, candidate_id, proof["policy"], proof["review"], proof["metrics"])["decision"] != "pass"):
+                raise ValueError("inconsistent receipt content")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ValueError("holdout receipt is missing or inconsistent") from exc
         history_hash = json.loads(row[3])["exposure_history_sha256"]
         snapshot = self.connection.execute("SELECT 1 FROM holdout_cohort_histories WHERE cohort_id = ? AND history_sha256 = ?", (row[5], history_hash)).fetchone()
         attestation = self.connection.execute("SELECT 1 FROM holdout_history_attestations WHERE cohort_id = ?", (row[5],)).fetchone()

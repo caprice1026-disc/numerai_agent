@@ -68,6 +68,19 @@ class DeploymentLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "passed holdout"):
             self.ledger.prepare("bad", "model", 1413, "0" * 64, self.query, "d" * 64, {"runtime": "v1"})
 
+    def test_receipt_damage_blocks_prepare_and_send(self):
+        self.prepare()
+        self.registry.connection.execute("UPDATE holdout_receipts SET receipt_json = '{}' WHERE query_id = ?", (self.query,))
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            self.prepare()
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            self.ledger.claim_send("request")
+
+    def test_missing_receipt_blocks_prepare(self):
+        self.registry.connection.execute("DELETE FROM holdout_receipts WHERE query_id = ?", (self.query,))
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            self.prepare()
+
     def test_late_exposure_blocks_prepared_send(self):
         self.prepare()
         holdout = HoldoutLedger(self.registry)

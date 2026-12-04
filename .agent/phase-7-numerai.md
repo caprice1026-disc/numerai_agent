@@ -64,6 +64,8 @@ GraphQL introspectionで `computePickles` はvalidation・diagnostics・trigger�
 
 `deployment.ledger.DeploymentLedger` はpass済みと記録された候補のみ要求登録を許し、同一モデル枠・roundの同時要求と送信権の重複取得を拒否する。送信結果不明のまま自動再送せず、遠隔IDと観測を後から保存できる。現時点では証拠のOS境界、packageと凍結候補の実体照合、実送信・遠隔terminal判定を実装していないため、この台帳単体を提出許可とみなさない。
 
+送信要求の登録時とclaim時には、保存済みreceiptの存在・hash・候補・cohort・判定を照合し、固定policyによる判定を再計算する。欠損や破損は拒否する。ただし同じDBへの書き換え権限がある相手に対する認証や隔離ではない。
+
 ## インターフェースと依存
 
 `numerapi==3.1.1` を使用する。取得済みSDKの `submission_ids(model_id)`、`model_upload(file_path, tournament, model_id, data_version, docker_image)`、`diagnostics(model_id, diagnostics_id)` の署名を確認した。返却値と状態の意味は実schemaで個別に検証する。
