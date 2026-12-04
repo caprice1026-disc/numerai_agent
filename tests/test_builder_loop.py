@@ -4,11 +4,30 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from orchestrator.builder_loop import PLAN_SCHEMA, TRIAL, _sdk_stage
+from orchestrator.budget import Budget
+from orchestrator.builder_loop import PLAN_SCHEMA, TRIAL, _sdk_stage, run
 from registry.store import Registry
 
 
 class BuilderLoopTests(unittest.TestCase):
+    def test_observed_overrun_stops_before_training(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def observe(registry, stages):
+                budget = Budget(registry)
+                digest = budget.observe("builder-budget", {"llm_tokens": 600000}, {"source": "test"})
+                return {"observed_tokens": 600000, "evidence_sha256": digest, "remaining": budget.remaining(TRIAL)}
+            with patch("orchestrator.builder_loop._build", return_value={"thread_id": "parent"}), \
+                    patch("orchestrator.builder_loop.observe_stages", side_effect=observe), \
+                    patch("orchestrator.builder_loop._job", side_effect=AssertionError("training must not start")):
+                with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                    run(directory, "sha256:" + "1" * 64)
+            registry = Registry(Path(directory) / "registry.sqlite")
+            try:
+                self.assertEqual(registry.get_trial(TRIAL)["state"], "failed")
+                self.assertEqual(Budget(registry).remaining(TRIAL)["llm_tokens"], -100000)
+            finally:
+                registry.close()
+
     def test_sdk_stage_is_idempotent_and_refuses_changed_request(self):
         with tempfile.TemporaryDirectory() as directory:
             registry = Registry(Path(directory) / "registry.sqlite")

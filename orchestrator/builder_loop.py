@@ -19,6 +19,7 @@ from orchestrator.container_runner import execute
 from orchestrator.isolated_toy import _put
 from orchestrator.sdk_probe import run_turn, verify_mcp_scope, verify_thread_identity
 from orchestrator.toy_campaign import _synthetic
+from orchestrator.thread_usage import observe_stages
 from orchestrator.windows_research_sandbox import resume_synthetic_test_session, synthetic_test_session, verify_staged
 from registry.artifacts import store_file
 from registry.store import Registry
@@ -46,7 +47,7 @@ def _code_hash():
     paths = ("orchestrator/builder_loop.py", "orchestrator/builder_candidate.py", "orchestrator/builder_worker.py",
              "orchestrator/windows_research_sandbox.py", "orchestrator/isolated_toy.py", "orchestrator/isolated_toy_worker.py",
              "orchestrator/container_runner.py", "orchestrator/sdk_probe.py", "orchestrator/agent_toy.py",
-             "orchestrator/budget.py", "orchestrator/toy_campaign.py", "models/baseline.py",
+             "orchestrator/budget.py", "orchestrator/thread_usage.py", "orchestrator/toy_campaign.py", "models/baseline.py",
              "evaluation/split.py", "evaluation/scorer.py", "registry/store.py", "registry/artifacts.py", "requirements.lock",
              ".codex/agents/researcher.toml", ".codex/agents/builder.toml", ".codex/agents/evaluator.toml")
     digest = hashlib.sha256()
@@ -154,13 +155,22 @@ def _artifacts(registry, root, files):
         registry.register_artifact(artifact_id, TRIAL, kind, artifact["path"], "research")
 
 
+def _observe_budget(registry, stages):
+    observed = observe_stages(registry, stages)
+    if observed["remaining"]["llm_tokens"] < 0:
+        registry.transition(TRIAL, "builder-budget-exceeded", "failed",
+                            {"observed_tokens": observed["observed_tokens"], "evidence_sha256": observed["evidence_sha256"]})
+        raise RuntimeError("observed LLM token use exceeds the campaign budget")
+    return observed
+
+
 def run(directory, image_id):
     root = Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=True)
     registry = Registry(root / "registry.sqlite")
     try:
         budget = Budget(registry)
-        budget.configure(TRIAL, {"jobs": 2, "wall_seconds": 240, "llm_tokens": 150000})
+        budget.configure(TRIAL, {"jobs": 2, "wall_seconds": 240, "llm_tokens": 500000})
         registry.register_trial(TRIAL, {"synthetic": True, "image": image_id, "code_sha256": _code_hash()})
         state = registry.get_trial(TRIAL)["state"]
         if state == "succeeded":
@@ -173,10 +183,21 @@ def run(directory, image_id):
                     "review": registry.get_attempt("review")["result"]["response"]}
         if state not in ("planned", "running"):
             raise RuntimeError(f"trial cannot be restarted: {state}")
-        budget.reserve(TRIAL, "builder-budget", {"jobs": 2, "wall_seconds": 240, "llm_tokens": 150000})
+        budget.reserve(TRIAL, "builder-budget", {"jobs": 2, "wall_seconds": 240, "llm_tokens": 500000})
         if state == "planned":
             registry.transition(TRIAL, "builder-started", "running", {})
         build = _build(registry, root)
+        existing_stages = [build]
+        missing = False
+        for name in ("analysis", "review"):
+            attempt = _attempt(registry, name)
+            if attempt is None:
+                missing = True
+            elif missing or attempt["status"] != "succeeded" or not isinstance(attempt["result"], dict):
+                raise RuntimeError(f"SDK stage {name} is unresolved; no automatic retry")
+            else:
+                existing_stages.append(attempt["result"])
+        _observe_budget(registry, existing_stages)
         source = Path(registry.get_artifact("builder-source")["path"]).read_bytes()
         if hashlib.sha256(source).hexdigest() != build["source_sha256"] or validate_candidate(source) != build["settings"]:
             raise ValueError("frozen candidate does not match the Builder record")
@@ -219,6 +240,7 @@ def run(directory, image_id):
                 analysis = _sdk_stage(registry, codex, thread, "analysis", analysis_prompt, REPORT_SCHEMA, {"evaluator"})
                 if analysis["response"]["comparison"] != _comparison(metrics):
                     raise ValueError("analysis disagrees with fixed metrics")
+                _observe_budget(registry, [build, analysis])
                 prior_review = _attempt(registry, "review")
                 if prior_review is not None and prior_review["status"] != "succeeded":
                     raise RuntimeError("review is unresolved; no automatic retry")
@@ -235,6 +257,7 @@ def run(directory, image_id):
                 raise RuntimeError("SDK result is unresolved or request changed")
         if analysis["response"]["comparison"] != _comparison(metrics) or review["response"]["comparison"] != _comparison(metrics):
             raise ValueError("agent comparison disagrees with fixed metrics")
+        _observe_budget(registry, [build, analysis, review])
         budget.settle("builder-budget", {"jobs": 2, "wall_seconds": None, "llm_tokens": None})
         registry.transition(TRIAL, "builder-completed", "succeeded", {"metrics_artifact": "builder-metrics"})
         return {"build": build["response"], "settings": build["settings"], "metrics": metrics,
