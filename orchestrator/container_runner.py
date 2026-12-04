@@ -10,6 +10,24 @@ import time
 from datetime import datetime
 
 
+SUPERVISOR = """
+import subprocess
+import sys
+import time
+
+deadline = float(sys.argv[1])
+remaining = deadline - time.time()
+if remaining <= 0:
+    sys.exit(124)
+process = subprocess.Popen(sys.argv[2:], user=65534, group=65534, extra_groups=[], start_new_session=True)
+try:
+    status = process.wait(timeout=max(0, deadline - time.time()))
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+sys.exit(status)
+"""
+
+
 def _docker(*args, timeout=30, check=True):
     return subprocess.run(["docker", *args], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=timeout, check=check)
@@ -45,7 +63,8 @@ def _input_digest(directory):
     return digest.hexdigest()
 
 
-def execute(registry, attempt_id, image_id, input_dir, output_dir, command, cpu, memory_mb, timeout_seconds):
+def execute(registry, attempt_id, image_id, input_dir, output_dir, command, cpu, memory_mb, timeout_seconds,
+            *, enforce_deadline=True, trusted_image_ids=None):
     """保存済みattemptを実行または再照合し、terminal resultを返す。"""
     attempt = registry.get_attempt(attempt_id)
     name = attempt["external_job_id"]
@@ -65,9 +84,28 @@ def execute(registry, attempt_id, image_id, input_dir, output_dir, command, cpu,
         raise ValueError("cpu must be positive and finite")
     if type(memory_mb) is not int or memory_mb <= 0 or type(timeout_seconds) is not int or timeout_seconds <= 0:
         raise ValueError("memory and timeout must be positive integers")
+    if type(enforce_deadline) is not bool:
+        raise ValueError("enforce_deadline must be a boolean")
+    entrypoint = []
+    if enforce_deadline:
+        if not isinstance(trusted_image_ids, (list, tuple)) or image_id not in trusted_image_ids:
+            raise ValueError("deadline supervision requires an explicitly trusted image")
+        image = json.loads(_docker("image", "inspect", image_id).stdout)[0]
+        configuration = image.get("Config", {})
+        if configuration.get("Volumes"):
+            raise ValueError("trusted image must not declare writable volumes")
+        unsafe_environment = {"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"}
+        if any(item.partition("=")[0] in unsafe_environment for item in configuration.get("Env", [])):
+            raise ValueError("trusted image must not alter dynamic loader configuration")
+        entrypoint = configuration.get("Entrypoint") or []
+        if not isinstance(entrypoint, list) or any(not isinstance(arg, str) or not arg for arg in entrypoint):
+            raise ValueError("image entrypoint is invalid")
     spec = {"runner_spec_version": 3, "image": image_id, "input": str(path), "input_sha256": _input_digest(path),
             "output": str(output), "command": command, "cpu": cpu,
             "memory_mb": memory_mb, "timeout_seconds": timeout_seconds}
+    if enforce_deadline:
+        spec.update({"runner_spec_version": 6, "enforce_deadline": True,
+                     "supervisor_sha256": hashlib.sha256(SUPERVISOR.encode("utf-8")).hexdigest()})
     fingerprint = hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     if attempt["status"] not in ("reserved", "running"):
         if not attempt["result"] or attempt["result"].get("spec_sha256") != fingerprint:
@@ -83,6 +121,9 @@ def execute(registry, attempt_id, image_id, input_dir, output_dir, command, cpu,
             registry.finish_attempt(attempt_id, "interrupted", result)
             return result
     if owns_launch:
+        privileges = (["--user", "0:0", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
+                       "--no-healthcheck", "--entrypoint", "/usr/local/bin/python"] if enforce_deadline else ["--user", "65534:65534"])
+        container_command = (["-I", "-c", SUPERVISOR, str(deadline), *entrypoint, *command] if enforce_deadline else command)
         created = _docker(
             "create", "--name", name, "--label", f"numerai.spec_sha256={fingerprint}",
             "--label", f"numerai.attempt_id={attempt_id}",
@@ -90,9 +131,9 @@ def execute(registry, attempt_id, image_id, input_dir, output_dir, command, cpu,
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
             "--env", "OMP_NUM_THREADS=1", "--env", "OPENBLAS_NUM_THREADS=1", "--env", "MKL_NUM_THREADS=1",
             "--env", "NUMEXPR_NUM_THREADS=1", "--env", "MPLCONFIGDIR=/tmp/matplotlib",
-            "--pids-limit", "32", "--memory", f"{memory_mb}m", "--cpus", str(cpu), "--user", "65534:65534",
+            "--pids-limit", "32", "--memory", f"{memory_mb}m", "--cpus", str(cpu), *privileges,
             "--mount", f"type=bind,source={path},target=/input,readonly",
-            "--mount", f"type=bind,source={output},target=/output", image_id, *command, check=False,
+            "--mount", f"type=bind,source={output},target=/output", image_id, *container_command, check=False,
         )
         if created.returncode != 0 and _inspect(name) is None:
             raise RuntimeError("container creation failed; attempt requires reconciliation")

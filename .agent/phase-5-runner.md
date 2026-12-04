@@ -11,7 +11,7 @@
 - [x] (2026-12-05) Docker 29.8.2の非root・network none・読み取り専用入力を合成データで確認した。
 - [x] (2026-12-05) 固定したコンテナ制約、事前予約、開始・再開・終了の照合を実装した。
 - [x] (2026-12-05) 正常終了、timeout、終了後の再接続、異なる設定による名前衝突を実Dockerで検証した。
-- [ ] controller停止中も期限を強制する外部監視と、予算・agent・scorerを結合する。
+- [ ] 信頼済みimageのcontainer内監視でcontroller停止後の期限を強制した。残りは予算・agent・scorerの本番結合とhost・Docker daemon障害時の復旧検証。
 
 ## 発見
 
@@ -39,7 +39,7 @@ imageを固定し、入力ディレクトリ、command、CPU・RAM・wall-clock�
 
 ## 検証と受入
 
-既存containerの再接続で2回実行しないこと、異なる入力条件で同じcontainer名を拒否すること、期限超過でコンテナが停止状態になったことを実測する。controllerが停止したままの場合の期限は別の監視が必要であり、この段階で保証しない。
+既存containerの再接続で2回実行しないこと、異なる入力条件で同じcontainer名を拒否すること、期限超過でコンテナが停止状態になったことを実測する。信頼済みimageの期限監視を有効にしたときはcontroller停止後もコンテナ内で期限を強制し、再接続後の状態を確認する。host・daemon停止時は別途確認する。
 
 ## 再実行と復旧
 
@@ -51,7 +51,9 @@ DBの予約とDockerの状態を先に照合する。開始済み記録のcontai
 
 公式Numerai Python 3.13 imageでは、pids上限32のまま数値ライブラリが大量のスレッドを作り `libgomp: Thread creation failed` となった。OpenMP、OpenBLAS、MKL、NumExprを1スレッドに固定し、書き込み可能な一時領域を設けて再試験したところ、runner経由の公式predict.pyが合成データで正常終了した。
 
-入力hashは起動前に計算するが、read-only bind mountはhost側の書き換えを防がない。入力を実験中に不変にするOS権限と、controller不在時の期限監視は未実装。入力には保護対象を含めないことが前提。
+入力hashは起動前に計算するが、read-only bind mountはhost側の書き換えを防がない。入力を実験中に不変にするOS権限は未実装。入力には保護対象を含めないことが前提。
+
+期限監視を既定で有効にし、呼出側が明示した信頼済みimage IDのみを使用する。containerのPID 1は限定されたcapabilityを持つ監視用processで、実行コードはUID 65534・capabilityなし・no-new-privilegesの子processとして実行する。監視用Pythonは `-I` で起動し、imageの書き込み可能volumeと動的loaderの上書きを拒否し、healthcheckを無効にする。子から監視processへのSIGKILLが拒否されること、controllerを強制終了しても期限後にcontainerがexit code 124で終了し、再接続後にinterruptedとして台帳に記録されることを実Dockerで確認した。監視processに使用するPython実行ファイルは信頼済みimageの内容に依存するため、imageの審査とIDの固定が必要。旧runnerの照合には `enforce_deadline=False` を明示できるが、controller停止時の期限強制はない。daemonやhost自体の障害からの復旧は未検証。
 
 ## インターフェースと依存
 
@@ -60,3 +62,5 @@ DBの予約とDockerの状態を先に照合する。開始済み記録のcontai
 変更記録（2026-12-05）: 起動権の競合と復旧時の二重実行を避けるため、再開時のcreatedは手動照合が必要な状態とし、実Dockerの結果と制限を記録した。
 
 変更記録（2026-12-05）: 公式runtimeとの結合試験により数値ライブラリのスレッド数と一時領域を固定した。
+
+変更記録（2026-12-05）: 信頼済みimage内での期限監視と権限分離を追加し、controller強制終了後の停止・再照合を実測した。

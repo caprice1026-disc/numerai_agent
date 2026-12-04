@@ -65,7 +65,7 @@ live[['numerai_ticker', 'date']].to_parquet(work / 'benchmark.parquet')
                 result = execute(registry, "inference", image_id, input_dir, output_dir,
                                  ["--model", "/input/predict.pkl", "--dataset", "/input/live.parquet",
                                   "--benchmarks", "/input/benchmark.parquet", "--output_dir", "/output"],
-                                 1, 4096, 90)
+                                 1, 4096, 90, enforce_deadline=True, trusted_image_ids=[image_id])
                 if result["exit_code"] != 0:
                     logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True, errors="replace", check=False)
                     self.fail(f"official runtime failed: {logs.stdout}\n{logs.stderr}")
