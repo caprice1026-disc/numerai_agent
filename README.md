@@ -2,7 +2,7 @@
 
 Numerai向けの自己改善ML研究エージェント。Pythonが実験・予算・評価・昇格を管理し、Codexが仮説の提案、実装、結果の分析を担う。
 
-**現在は調査・設計文書とディレクトリの雛形を整備した段階。学習、評価サービス、SDK接続、提出処理は未実装。** 文書中の設定例は実行確認済みの完成コードではない。
+**現在は設計文書、キャンペーン設定検証、SDKのtoy疎通試験、合成データで検証した固定scorerを整備した段階。学習、評価サービス、研究ループ、提出処理は未実装。** 設定例は未確定値を含み、そのまま研究を開始できない。
 
 ## 採用した方針
 
@@ -40,6 +40,8 @@ Registryは図の処理段階に到達した時だけでなく、実験計画の
 ## 実装を始めるとき
 
 [AGENTS.md](AGENTS.md)と[program.md](program.md)を読み、[Phase 0](docs/implementation-plan.md#phase-0-仕様と実行環境の固定)から進める。最初にSDKの小さな疎通、データ契約、固定scorer、再現可能なbaselineを成立させる。
+
+Python 3.10.9のWindows環境で確認した依存関係は `requirements.lock` に記録している。設定の検証は `python -m orchestrator.campaign configs/campaign.example.json`、自動試験は `python -m unittest discover -s tests` で実行できる。SDKのtoy試験は `.agent/phase-1-sdk.md` にある未検証事項を含み、完了した研究ループではない。
 
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。
 

@@ -11,7 +11,7 @@
 - [x] (2026-12-05) Python SDK 0.174.0と同梱runtimeで単一スレッドの応答を確認した。
 - [x] (2026-12-05) 役割定義、toy課題とSDKの監査コードを作った。
 - [ ] 生成イベントと別ReviewerのID、JSON結果を確認した。残りはcustom roleの実適用とReviewerの可視範囲の検証。
-- [ ] 失敗・中断と使用量を検証し、観測できない項目を明示する。
+- [ ] 中断要求と終了状態を確認した。残りは外部jobの停止、異常出力、親子別usageと期限管理の検証。
 
 ## 発見
 
@@ -47,10 +47,14 @@ toy実行は認証と利用枠を使う。失敗した場合は実行履歴を�
 
 ## 証拠
 
-SDK 0.174.0の単一threadは `completed` と `OK` を返した。toy課題は3つの別々の `subAgentActivity` のstarted/completedを記録し、親と別Reviewerはともに `{"result":5}` を返した。親のusageは観測されたが、子のusageは未確認。custom roleの適用、停止、設定・共有memoryの隔離は未確認。
+SDK 0.174.0の単一threadは `completed` と `OK` を返した。toy課題は3つの別々の `subAgentActivity` のstarted/completedを記録し、親と別Reviewerはともに `{"result":5}` を返した。親のusageは観測されたが、子のusageは未確認。custom roleの適用、外部jobの停止、設定・共有memoryの隔離は未確認。
+
+別途、開始直後の `interrupt()` は `no active turn` を返した。1秒待ってからの要求は正常に返り、turnの終端状態は `interrupted`、usageは未観測だった。外部jobが停止した証拠ではない。
 
 ## インターフェースと依存
 
 `openai-codex==0.174.0` と同梱runtimeを使う。`orchestrator.sdk_probe` は各実行に異なるIDを付けてスレッドID、観測イベント、usage、結果を保存する。SDK実行時に秘密情報を成果物へ出力しない。
 
 変更記録（2026-12-05）: 実際のイベント形式と未検証の条件を記録し、実行コマンドを追記した。
+
+変更記録（2026-12-05）: turn中断の実測結果と未観測usageを追記した。
