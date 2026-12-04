@@ -104,6 +104,12 @@ def _date(value):
         raise ValueError("dates must use YYYY-MM-DD") from exc
 
 
+def _overlaps(first, second):
+    date_overlap = first["start"] <= second["end"] and second["start"] <= first["end"]
+    label_overlap = first["label_start"] <= second["label_end"] and second["label_start"] <= first["label_end"]
+    return date_overlap or label_overlap
+
+
 class HoldoutLedger:
     def __init__(self, registry):
         self.connection = registry.connection
@@ -125,7 +131,102 @@ class HoldoutLedger:
                 query_id TEXT PRIMARY KEY REFERENCES holdout_queries(query_id),
                 job_id TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS holdout_exposures (
+                exposure_id TEXT PRIMARY KEY, definition TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS holdout_history_snapshots (
+                sha256 TEXT PRIMARY KEY, snapshot TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS holdout_invalidated (
+                cohort_id TEXT PRIMARY KEY REFERENCES holdout_cohorts(cohort_id),
+                exposure_id TEXT NOT NULL REFERENCES holdout_exposures(exposure_id), created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS holdout_history_attestations (
+                cohort_id TEXT PRIMARY KEY REFERENCES holdout_cohorts(cohort_id),
+                history_sha256 TEXT NOT NULL REFERENCES holdout_history_snapshots(sha256),
+                audit_sha256 TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS holdout_cohort_histories (
+                cohort_id TEXT PRIMARY KEY REFERENCES holdout_cohorts(cohort_id),
+                history_sha256 TEXT NOT NULL REFERENCES holdout_history_snapshots(sha256)
+            );
+            CREATE TABLE IF NOT EXISTS holdout_receipts (
+                query_id TEXT PRIMARY KEY REFERENCES holdout_queries(query_id),
+                receipt_json TEXT NOT NULL, sha256 TEXT NOT NULL
+            );
         """)
+
+    def _history(self):
+        rows = self.connection.execute("SELECT exposure_id, definition FROM holdout_exposures ORDER BY exposure_id")
+        return _json([{"exposure_id": exposure_id, "definition": json.loads(definition)} for exposure_id, definition in rows])
+
+    def exposure_history_hash(self):
+        return hashlib.sha256(self._history().encode("utf-8")).hexdigest()
+
+    def _history_verified(self, cohort_id, definition):
+        snapshot = self.connection.execute("SELECT 1 FROM holdout_cohort_histories WHERE cohort_id = ? AND history_sha256 = ?",
+                                           (cohort_id, definition["exposure_history_sha256"])).fetchone()
+        attestation = self.connection.execute("SELECT 1 FROM holdout_history_attestations WHERE cohort_id = ?", (cohort_id,)).fetchone()
+        return snapshot is not None or attestation is not None
+
+    def attest_legacy_cohort(self, cohort_id, audit_sha256):
+        """旧cohortの履歴を別途監査した証拠に基づき、現在の台帳snapshotと紐付ける。"""
+        if not _hash(audit_sha256):
+            raise ValueError("audit must be a SHA-256 hash")
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute("SELECT definition FROM holdout_cohorts WHERE cohort_id = ?", (cohort_id,)).fetchone()
+            if row is None:
+                raise ValueError("unknown cohort")
+            existing = self.connection.execute("SELECT audit_sha256 FROM holdout_history_attestations WHERE cohort_id = ?", (cohort_id,)).fetchone()
+            if existing:
+                if existing[0] != audit_sha256:
+                    raise ValueError("cohort already has a different audit")
+            else:
+                if self.connection.execute("SELECT 1 FROM holdout_invalidated WHERE cohort_id = ?", (cohort_id,)).fetchone():
+                    raise ValueError("cohort is invalidated by known exposure")
+                history = self._history()
+                if any(_overlaps(json.loads(row[0]), item["definition"]) for item in json.loads(history)):
+                    raise ValueError("cohort overlaps a known exposure")
+                digest = hashlib.sha256(history.encode("utf-8")).hexdigest()
+                now = _now()
+                self.connection.execute("INSERT OR IGNORE INTO holdout_history_snapshots VALUES (?, ?, ?)", (digest, history, now))
+                self.connection.execute("INSERT INTO holdout_history_attestations VALUES (?, ?, ?, ?)", (cohort_id, digest, audit_sha256, now))
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def record_exposure(self, exposure_id, definition):
+        _identifier(exposure_id, "exposure_id")
+        fields = {"start", "end", "label_start", "label_end", "target", "source", "evidence_sha256"}
+        if not isinstance(definition, dict) or set(definition) != fields:
+            raise ValueError("exposure definition has missing or unexpected fields")
+        start, end, label_start, label_end = [_date(definition[name]) for name in ("start", "end", "label_start", "label_end")]
+        if start > end or label_start > label_end:
+            raise ValueError("invalid exposure interval")
+        _identifier(definition["target"], "target")
+        _identifier(definition["source"], "source")
+        if not _hash(definition["evidence_sha256"]):
+            raise ValueError("exposure evidence must be a SHA-256 hash")
+        encoded = _json(definition)
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self.connection.execute("SELECT definition FROM holdout_exposures WHERE exposure_id = ?", (exposure_id,)).fetchone()
+            if existing:
+                if existing[0] != encoded:
+                    raise ValueError("exposure ID already has different content")
+            else:
+                now = _now()
+                self.connection.execute("INSERT INTO holdout_exposures VALUES (?, ?, ?)", (exposure_id, encoded, now))
+                for cohort_id, cohort_json in self.connection.execute("SELECT cohort_id, definition FROM holdout_cohorts").fetchall():
+                    if _overlaps(json.loads(cohort_json), definition):
+                        self.connection.execute("INSERT OR IGNORE INTO holdout_invalidated VALUES (?, ?, ?)",
+                                                (cohort_id, exposure_id, now))
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
 
     def register_candidate(self, components):
         candidate_id = freeze_candidate(components)
@@ -159,17 +260,24 @@ class HoldoutLedger:
             if existing:
                 if existing[0] != encoded:
                     raise ValueError("cohort ID already has different content")
+                if not self._history_verified(cohort_id, definition):
+                    raise ValueError("existing cohort exposure history is unverified")
             else:
-                for old_json, old_label_start, old_label_end in self.connection.execute(
-                    "SELECT definition, label_start, label_end FROM holdout_cohorts"
-                ):
-                    old = json.loads(old_json)
-                    label_overlap = old_label_start <= label_end.isoformat() and old_label_end >= label_start.isoformat()
-                    date_overlap = old["start"] <= end.isoformat() and old["end"] >= start.isoformat()
-                    if label_overlap or date_overlap:
+                history = self._history()
+                history_hash = hashlib.sha256(history.encode("utf-8")).hexdigest()
+                if history_hash != definition["exposure_history_sha256"]:
+                    raise ValueError("exposure history snapshot does not match")
+                for exposure in json.loads(history):
+                    if _overlaps(exposure["definition"], definition):
+                        raise ValueError("cohort overlaps a known exposure")
+                for (old_json,) in self.connection.execute("SELECT definition FROM holdout_cohorts"):
+                    if _overlaps(json.loads(old_json), definition):
                         raise ValueError("cohort date or label interval overlaps an existing cohort")
+                self.connection.execute("INSERT OR IGNORE INTO holdout_history_snapshots VALUES (?, ?, ?)",
+                                        (history_hash, history, _now()))
                 self.connection.execute("INSERT INTO holdout_cohorts VALUES (?, ?, ?, ?, ?, ?)",
                                         (cohort_id, encoded, label_start.isoformat(), label_end.isoformat(), limit, _now()))
+                self.connection.execute("INSERT INTO holdout_cohort_histories VALUES (?, ?)", (cohort_id, history_hash))
             self.connection.execute("COMMIT")
         except Exception:
             self.connection.execute("ROLLBACK")
@@ -178,17 +286,26 @@ class HoldoutLedger:
     def reserve(self, cohort_id, candidate_id):
         self.connection.execute("BEGIN IMMEDIATE")
         try:
+            cohort_row = self.connection.execute(
+                "SELECT c.max_queries, c.definition, i.exposure_id FROM holdout_cohorts c "
+                "LEFT JOIN holdout_invalidated i ON i.cohort_id = c.cohort_id WHERE c.cohort_id = ?", (cohort_id,)
+            ).fetchone()
+            if cohort_row is None:
+                raise ValueError("unknown cohort")
+            if cohort_row[2] is not None:
+                raise ValueError("cohort is invalidated by known exposure")
+            if not self._history_verified(cohort_id, json.loads(cohort_row[1])):
+                raise ValueError("cohort exposure history is unverified")
             existing = self.connection.execute("SELECT query_id FROM holdout_queries WHERE cohort_id = ? AND candidate_id = ?",
                                                (cohort_id, candidate_id)).fetchone()
             if existing:
                 query_id = existing[0]
             else:
-                cohort = self.connection.execute("SELECT max_queries FROM holdout_cohorts WHERE cohort_id = ?", (cohort_id,)).fetchone()
                 candidate = self.connection.execute("SELECT 1 FROM holdout_candidates WHERE candidate_id = ?", (candidate_id,)).fetchone()
-                if cohort is None or candidate is None:
+                if candidate is None:
                     raise ValueError("unknown cohort or candidate")
                 count = self.connection.execute("SELECT COUNT(*) FROM holdout_queries WHERE cohort_id = ?", (cohort_id,)).fetchone()[0]
-                if count >= cohort[0]:
+                if count >= cohort_row[0]:
                     raise ValueError("holdout query limit exceeded")
                 query_id = uuid.uuid4().hex
                 self.connection.execute("INSERT INTO holdout_queries VALUES (?, ?, ?, 'reserved', NULL, NULL, ?, NULL)",
@@ -203,10 +320,19 @@ class HoldoutLedger:
         _identifier(job_id, "job_id")
         self.connection.execute("BEGIN IMMEDIATE")
         try:
-            row = self.connection.execute("SELECT state FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()
+            row = self.connection.execute(
+                "SELECT q.state, i.exposure_id, c.definition FROM holdout_queries q "
+                "JOIN holdout_cohorts c ON c.cohort_id = q.cohort_id "
+                "LEFT JOIN holdout_invalidated i ON i.cohort_id = c.cohort_id WHERE q.query_id = ?", (query_id,)
+            ).fetchone()
             existing = self.connection.execute("SELECT job_id FROM holdout_jobs WHERE query_id = ?", (query_id,)).fetchone()
             if row is None:
                 raise ValueError("unknown query")
+            if row[1] is not None:
+                raise ValueError("cohort is invalidated by known exposure")
+            cohort_id = self.connection.execute("SELECT cohort_id FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()[0]
+            if not self._history_verified(cohort_id, json.loads(row[2])):
+                raise ValueError("cohort exposure history is unverified")
             if existing:
                 if existing[0] != job_id:
                     raise ValueError("query already has a different job")
@@ -227,15 +353,22 @@ class HoldoutLedger:
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             row = self.connection.execute(
-                "SELECT q.state, q.decision, q.receipt_sha256, q.candidate_id, c.definition "
-                "FROM holdout_queries q JOIN holdout_cohorts c ON c.cohort_id = q.cohort_id WHERE q.query_id = ?", (query_id,)
+                "SELECT q.state, q.decision, q.receipt_sha256, q.candidate_id, c.definition, i.exposure_id "
+                "FROM holdout_queries q JOIN holdout_cohorts c ON c.cohort_id = q.cohort_id "
+                "LEFT JOIN holdout_invalidated i ON i.cohort_id = c.cohort_id WHERE q.query_id = ?", (query_id,)
             ).fetchone()
             if row is None:
                 raise ValueError("unknown query")
+            if row[5] is not None:
+                raise ValueError("cohort is invalidated by known exposure")
+            cohort_id = self.connection.execute("SELECT cohort_id FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()[0]
+            if not self._history_verified(cohort_id, json.loads(row[4])):
+                raise ValueError("cohort exposure history is unverified")
             decision = evaluate_gate(json.loads(row[4]), row[3], policy, review, metrics)["decision"]
             receipt = {"query_id": query_id, "candidate_id": row[3], "cohort": json.loads(row[4]),
                        "policy": policy, "review": review, "metrics": metrics, "decision": decision}
-            receipt_sha256 = hashlib.sha256(_json(receipt).encode("utf-8")).hexdigest()
+            receipt_json = _json(receipt)
+            receipt_sha256 = hashlib.sha256(receipt_json.encode("utf-8")).hexdigest()
             if row[:3] == ("completed", decision, receipt_sha256):
                 pass
             elif row[:3] == ("running", None, None):
@@ -243,6 +376,11 @@ class HoldoutLedger:
                                         (decision, receipt_sha256, _now(), query_id))
             else:
                 raise ValueError("query already completed with different result")
+            existing_receipt = self.connection.execute("SELECT receipt_json, sha256 FROM holdout_receipts WHERE query_id = ?", (query_id,)).fetchone()
+            if existing_receipt and existing_receipt != (receipt_json, receipt_sha256):
+                raise ValueError("stored receipt differs from the decision")
+            if not existing_receipt:
+                self.connection.execute("INSERT INTO holdout_receipts VALUES (?, ?, ?)", (query_id, receipt_json, receipt_sha256))
             self.connection.execute("COMMIT")
             return decision
         except Exception:
@@ -250,7 +388,18 @@ class HoldoutLedger:
             raise
 
     def get_query(self, query_id):
-        row = self.connection.execute("SELECT cohort_id, candidate_id, state, decision, receipt_sha256 FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()
+        row = self.connection.execute(
+            "SELECT q.cohort_id, q.candidate_id, q.state, q.decision, q.receipt_sha256, i.exposure_id "
+            "FROM holdout_queries q LEFT JOIN holdout_invalidated i ON i.cohort_id = q.cohort_id WHERE q.query_id = ?", (query_id,)
+        ).fetchone()
         if row is None:
             raise ValueError("unknown query")
-        return dict(zip(("cohort_id", "candidate_id", "state", "decision", "receipt_sha256"), row))
+        return dict(zip(("cohort_id", "candidate_id", "state", "decision", "receipt_sha256", "invalidating_exposure_id"), row))
+
+    def get_protected_receipt(self, query_id):
+        row = self.connection.execute("SELECT receipt_json, sha256 FROM holdout_receipts WHERE query_id = ?", (query_id,)).fetchone()
+        if row is None:
+            raise ValueError("unknown protected receipt")
+        if hashlib.sha256(row[0].encode("utf-8")).hexdigest() != row[1]:
+            raise ValueError("protected receipt hash mismatch")
+        return json.loads(row[0])

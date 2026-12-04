@@ -10,6 +10,7 @@
 
 - [x] (2026-12-05) 候補と評価対象の識別、期間の重複検査、照会予約とjobのclaimを実装した。
 - [x] (2026-12-05) 同時照会、同一候補の再要求、jobの同時claim、結果の再登録を試験した。
+- [x] (2026-12-05) 記録された露出履歴のsnapshotと重複を照合し、後から判明した露出でcohortを無効化する処理を追加した。
 - [ ] 固定policy・独立review・coverageと正式metricsの機械判定を実装した。残りは実artifact照合、feature-only推論、trusted scorer、独立Reviewerと実アクセス境界への接続。
 
 ## 発見
@@ -48,6 +49,10 @@
 
 候補構成要素のどれを変えてもhashが変わり、日付・label区間の重複、照会上限、同時claim、確定結果の変更を拒否した。jobのclaimは起動権を一度だけ返す。worker停止後はrunningのまま残す。固定policy hash、reviewの候補ID、coverage、日付別差分、平均と年別集計を検証して判定する。receipt hashはこれらの入力を正規化した内容から計算する。実ファイルhashの照合、reviewの発行主体、露出履歴の真偽、実thresholdの決定、保護領域との接続は未実装。
 
+登録済み露出とcohortの日付またはlabel区間が重なる場合は新規登録を拒否する。後日露出が記録された場合は既存cohortを無効化し、照会・判定と未送信の提出要求を止める。旧cohortに履歴snapshotの紐付けがない場合は照会を拒否し、別途監査した証拠のhashを `attest_legacy_cohort` で紐付けられる。台帳に記録されていない過去の露出を自動で発見するものではない。
+
+判定に使った詳細receiptはqueryの状態変更と同じtransactionでDBに保存し、hashを照合して取得できる。現段階では研究側と同じDBを使うため、OS隔離なしに実Holdoutの詳細を入れない。
+
 ## インターフェースと依存
 
 `evaluation.holdout.HoldoutLedger` は `Registry` のSQLite接続を使う。`freeze_candidate` は必須artifactのSHA-256からcandidate IDを作る。`register_cohort` と `reserve` はトランザクション内で検証する。
@@ -55,3 +60,5 @@
 変更記録（2026-12-05）: 候補・cohort・照会台帳と合成試験の結果を記録した。実際のデータ隔離や昇格判定とは区別する。
 
 変更記録（2026-12-05）: 固定policy・review・metricsに基づく機械判定を追加し、未接続の信頼境界を明示した。
+
+変更記録（2026-12-05）: 露出履歴のsnapshot、後からの露出による無効化、旧cohortの監査経路を追加した。

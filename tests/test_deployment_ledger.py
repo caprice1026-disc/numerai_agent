@@ -23,7 +23,7 @@ class DeploymentLedgerTests(unittest.TestCase):
         cohort = {"start": "2020-01-01", "end": "2020-12-31", "label_start": "2020-01-02",
                   "label_end": "2021-03-31", "target": "target_jupiter_60", "dataset_sha256": "b" * 64,
                   "coverage_sha256": "c" * 64, "policy_sha256": policy_hash(policy),
-                  "exposure_history_sha256": "e" * 64, "max_queries": 1}
+                  "exposure_history_sha256": holdout.exposure_history_hash(), "max_queries": 1}
         holdout.register_cohort("cohort", cohort)
         self.query = holdout.reserve("cohort", self.candidate)
         holdout.claim(self.query, "scorer-job")
@@ -67,6 +67,16 @@ class DeploymentLedgerTests(unittest.TestCase):
     def test_unpassed_candidate_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "passed holdout"):
             self.ledger.prepare("bad", "model", 1413, "0" * 64, self.query, "d" * 64, {"runtime": "v1"})
+
+    def test_late_exposure_blocks_prepared_send(self):
+        self.prepare()
+        holdout = HoldoutLedger(self.registry)
+        holdout.record_exposure("leak", {"start": "2020-06-01", "end": "2020-06-30",
+                                        "label_start": "2020-06-01", "label_end": "2020-09-01",
+                                        "target": "target_jupiter_60", "source": "diagnostics",
+                                        "evidence_sha256": "f" * 64})
+        with self.assertRaisesRegex(ValueError, "passed holdout"):
+            self.ledger.claim_send("request")
 
 
 if __name__ == "__main__":

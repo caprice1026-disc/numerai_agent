@@ -25,6 +25,20 @@ class DeploymentLedger:
             );
         """)
 
+    def _check_holdout(self, candidate_id, query_id):
+        row = self.connection.execute(
+            "SELECT q.candidate_id, q.state, q.decision, c.definition, i.exposure_id, q.cohort_id "
+            "FROM holdout_queries q JOIN holdout_cohorts c ON c.cohort_id = q.cohort_id "
+            "LEFT JOIN holdout_invalidated i ON i.cohort_id = c.cohort_id WHERE q.query_id = ?", (query_id,)
+        ).fetchone()
+        if row is None or row[:3] != (candidate_id, "completed", "pass") or row[4] is not None:
+            raise ValueError("candidate has no matching passed holdout")
+        history_hash = json.loads(row[3])["exposure_history_sha256"]
+        snapshot = self.connection.execute("SELECT 1 FROM holdout_cohort_histories WHERE cohort_id = ? AND history_sha256 = ?", (row[5], history_hash)).fetchone()
+        attestation = self.connection.execute("SELECT 1 FROM holdout_history_attestations WHERE cohort_id = ?", (row[5],)).fetchone()
+        if snapshot is None and attestation is None:
+            raise ValueError("holdout exposure history is unverified")
+
     def prepare(self, request_id, model_id, round_number, candidate_id, holdout_query_id, package_sha256, spec):
         for value, name in ((request_id, "request_id"), (model_id, "model_id"), (holdout_query_id, "holdout_query_id")):
             _identifier(value, name)
@@ -36,6 +50,7 @@ class DeploymentLedger:
         content = (model_id, round_number, candidate_id, holdout_query_id, package_sha256, encoded)
         self.connection.execute("BEGIN IMMEDIATE")
         try:
+            self._check_holdout(candidate_id, holdout_query_id)
             existing = self.connection.execute(
                 "SELECT model_id, round_number, candidate_id, holdout_query_id, package_sha256, spec "
                 "FROM deployment_requests WHERE request_id = ?", (request_id,)
@@ -44,11 +59,6 @@ class DeploymentLedger:
                 if existing != content:
                     raise ValueError("request ID already has different content")
             else:
-                result = self.connection.execute(
-                    "SELECT candidate_id, state, decision FROM holdout_queries WHERE query_id = ?", (holdout_query_id,)
-                ).fetchone()
-                if result != (candidate_id, "completed", "pass"):
-                    raise ValueError("candidate has no matching passed holdout")
                 self.connection.execute("INSERT INTO deployment_requests VALUES (?, ?, ?, ?, ?, ?, ?, 'prepared', NULL, ?)",
                                         (request_id, *content, _now()))
             self.connection.execute("COMMIT")
@@ -59,9 +69,10 @@ class DeploymentLedger:
     def claim_send(self, request_id):
         self.connection.execute("BEGIN IMMEDIATE")
         try:
-            row = self.connection.execute("SELECT state FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
+            row = self.connection.execute("SELECT state, candidate_id, holdout_query_id FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
             if row is None:
                 raise ValueError("unknown deployment request")
+            self._check_holdout(row[1], row[2])
             claimed = row[0] == "prepared"
             if claimed:
                 self.connection.execute("UPDATE deployment_requests SET state = 'sending' WHERE request_id = ?", (request_id,))

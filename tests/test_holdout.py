@@ -25,7 +25,7 @@ class HoldoutTests(unittest.TestCase):
                        "label_start": "2020-01-02", "label_end": "2021-03-31",
                        "target": "target_jupiter_60", "dataset_sha256": "b" * 64,
                        "coverage_sha256": "c" * 64, "policy_sha256": policy_hash(self.policy),
-                       "exposure_history_sha256": "e" * 64, "max_queries": 1}
+                       "exposure_history_sha256": self.ledger.exposure_history_hash(), "max_queries": 1}
         self.ledger.register_cohort("h1", self.cohort)
 
     def test_candidate_is_derived_from_all_components(self):
@@ -51,11 +51,26 @@ class HoldoutTests(unittest.TestCase):
         self.ledger.finish(query, self.policy, review, metrics)
         self.ledger.finish(query, self.policy, review, metrics)
         self.assertEqual(self.ledger.get_query(query)["decision"], "pass")
+        self.assertEqual(self.ledger.get_protected_receipt(query)["metrics"], metrics)
         with self.assertRaisesRegex(ValueError, "different result"):
             self.ledger.finish(query, self.policy, dict(review, approved=False), metrics)
         modified = dict(self.components, model="b" * 64)
         with self.assertRaisesRegex(ValueError, "limit"):
             self.ledger.reserve("h1", self.ledger.register_candidate(modified))
+
+    def test_receipt_integrity_is_checked(self):
+        candidate = self.ledger.register_candidate(self.components)
+        query = self.ledger.reserve("h1", candidate)
+        self.ledger.claim(query, "job")
+        review = {"candidate_id": candidate, "approved": True, "receipt_sha256": "f" * 64}
+        metrics = {"key_sha256": self.cohort["coverage_sha256"], "spec_version": "v1", "numerai_tools_version": "0.4.3",
+                   "daily": [{"date": "2020-04-01", "count": 3, "candidate": 0.2,
+                              "baseline": 0.1, "difference": 0.1}],
+                   "mean_difference": 0.1, "yearly_mean_difference": {"2020": 0.1}}
+        self.ledger.finish(query, self.policy, review, metrics)
+        self.registry.connection.execute("UPDATE holdout_receipts SET receipt_json = '{}' WHERE query_id = ?", (query,))
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            self.ledger.get_protected_receipt(query)
 
     def test_overlapping_period_or_label_interval_cannot_be_renamed(self):
         overlapping = dict(self.cohort, start="2021-01-01", end="2021-12-31", label_start="2021-03-01", label_end="2022-01-01")
@@ -96,6 +111,44 @@ class HoldoutTests(unittest.TestCase):
             outcomes = list(executor.map(claim, range(2)))
         self.assertEqual(sorted(outcomes), [False, True])
         self.assertEqual(self.ledger.get_query(query)["state"], "running")
+
+    def test_late_exposure_invalidates_cohort_and_blocks_completion(self):
+        query = self.ledger.reserve("h1", self.ledger.register_candidate(self.components))
+        self.ledger.claim(query, "job")
+        exposure = {"start": "2020-06-01", "end": "2020-06-30", "label_start": "2020-06-01",
+                    "label_end": "2020-09-01", "target": "target_jupiter_60", "source": "diagnostics",
+                    "evidence_sha256": "f" * 64}
+        self.ledger.record_exposure("leak", exposure)
+        self.ledger.record_exposure("leak", exposure)
+        self.assertEqual(self.ledger.get_query(query)["invalidating_exposure_id"], "leak")
+        with self.assertRaisesRegex(ValueError, "invalidated"):
+            self.ledger.reserve("h1", freeze_candidate(self.components))
+        with self.assertRaisesRegex(ValueError, "invalidated"):
+            self.ledger.finish(query, self.policy, {}, {})
+
+    def test_exposure_history_hash_is_required_and_overlap_is_rejected(self):
+        other = dict(self.cohort, start="2022-01-01", end="2022-06-01",
+                     label_start="2022-01-01", label_end="2022-09-01")
+        exposure = {"start": "2022-02-01", "end": "2022-02-28", "label_start": "2022-02-01",
+                    "label_end": "2022-05-01", "target": "target_jupiter_60", "source": "research",
+                    "evidence_sha256": "f" * 64}
+        self.ledger.record_exposure("past", exposure)
+        with self.assertRaisesRegex(ValueError, "snapshot"):
+            self.ledger.register_cohort("h2", other)
+        other["exposure_history_sha256"] = self.ledger.exposure_history_hash()
+        with self.assertRaisesRegex(ValueError, "known exposure"):
+            self.ledger.register_cohort("h2", other)
+
+    def test_legacy_cohort_requires_explicit_audit_before_use(self):
+        self.registry.connection.execute("DELETE FROM holdout_cohort_histories WHERE cohort_id = ?", ("h1",))
+        candidate = self.ledger.register_candidate(self.components)
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            self.ledger.reserve("h1", candidate)
+        self.ledger.attest_legacy_cohort("h1", "f" * 64)
+        self.ledger.attest_legacy_cohort("h1", "f" * 64)
+        self.assertTrue(self.ledger.reserve("h1", candidate))
+        with self.assertRaisesRegex(ValueError, "different audit"):
+            self.ledger.attest_legacy_cohort("h1", "d" * 64)
 
     def test_gate_checks_frozen_policy_review_coverage_and_metrics(self):
         candidate = freeze_candidate(self.components)
