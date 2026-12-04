@@ -49,7 +49,7 @@ Python 3.10.9のWindows環境で確認した依存関係は `requirements.lock` 
 
 Codexの3役と新規Reviewerも接続する合成試験は `python -m orchestrator.agent_toy <出力先> <信頼済みimage ID>` で実行する。SDK認証と利用枠が必要で、未確定のSDK要求は自動で再送しない。子agentの使用量、金額上限、実データの隔離は未確立であり、本格的な自動研究や昇格処理ではない。手順は [.agent/agent-toy-loop.md](.agent/agent-toy-loop.md) を参照。
 
-上記の合成試験は `code_mode_host` が無効で、Builderは許可された変換を選ぶだけでコードを実行しない。別途、Windows MXCで新規workspaceとアクセス制限を検証する実験的な準備処理を追加したが、本格研究にはまだ接続していない。検証範囲と未確認のtoolは [.agent/windows-research-isolation.md](.agent/windows-research-isolation.md) を参照。
+上記の合成試験は `code_mode_host` が無効で、Builderは許可された変換を選ぶだけでコードを実行しない。別途、Windows MXCで新規workspaceとアクセス制限を検証する実験的な準備処理を、次の合成Builder試験に接続した。実データを使う本格研究への接続と、すべてのtoolの境界確認は未完了である。検証範囲と未確認のtoolは [.agent/windows-research-isolation.md](.agent/windows-research-isolation.md) を参照。
 
 実際にBuilderが作ったコードを隔離containerで実行する合成試験は `python -m orchestrator.builder_loop <出力先> <信頼済みimage ID>` で実行できる。変更範囲、復旧、未完了の境界は [.agent/builder-runner.md](.agent/builder-runner.md) に記録している。
 
@@ -58,6 +58,10 @@ Codexの3役と新規Reviewerも接続する合成試験は `python -m orchestra
 SDKの各sessionには開発中の `rollout_budget` も補助的に設定する。cached入力を含む総token数や料金の厳密な上限ではなく、response後の判定と再起動時のリセットがある。[実測と制限](.agent/native-rollout-budget.md)を参照。
 
 固定した実train部分とround 1413のlive特徴量で、Docker内の学習・公式推論・予測キーの照合を行う技術試験もある。入力snapshotとimageの条件、再現方法、未完了の境界は [.agent/real-live-baseline.md](.agent/real-live-baseline.md) を参照。提出や成績評価は行わない。
+
+その実データ学習済みbaselineは７部品を照合した候補として固定し、同じ依存版のDocker環境でパッケージ化して旧live入力の予測を再現した。候補の固定と再現手順は [.agent/real-candidate-freeze.md](.agent/real-candidate-freeze.md) を参照。これは正式なHoldout評価や将来成績の証明ではない。
+
+段階8では、合成課題を使って２つの研究手順を独立したCodex sessionで予備比較した。使用量の完全性と未使用の独立suiteは未検証のため、結果を自動採用しない。詳細は [.agent/meta-shadow-probe.md](.agent/meta-shadow-probe.md) を参照。
 
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。
 
