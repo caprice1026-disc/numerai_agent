@@ -36,13 +36,15 @@ def peak_process_memory_bytes():
     return int(value if sys.platform == "darwin" else value * 1024)
 
 
-def train_predict(training, validation, features, target, seed):
+def train_predict(training, validation, features, target, seed, *, num_leaves=15):
     if (not isinstance(features, list) or not features
             or any(not isinstance(name, str) or not name.startswith("feature_") for name in features)
             or len(set(features)) != len(features)):
         raise ValueError("features must be unique ordered feature names")
     if type(seed) is not int or not 0 <= seed < 2**31:
         raise ValueError("seed must be an integer between 0 and 2**31 - 1")
+    if type(num_leaves) is not int or num_leaves not in (7, 15, 31):
+        raise ValueError("num_leaves must be one of the permitted values")
     if not isinstance(target, str) or not target.startswith("target_"):
         raise ValueError("target must name an explicit target column")
     dates = []
@@ -85,7 +87,7 @@ def train_predict(training, validation, features, target, seed):
     if not np.isfinite(labels.to_numpy(dtype=float, na_value=np.nan)).all():
         raise ValueError("training target must be finite")
 
-    parameters = {"objective": "regression", "learning_rate": 0.05, "num_leaves": 15,
+    parameters = {"objective": "regression", "learning_rate": 0.05, "num_leaves": num_leaves,
                   "min_data_in_leaf": 20, "verbosity": -1, "num_threads": 1,
                   "seed": seed, "deterministic": True, "force_col_wise": True}
     started = time.perf_counter()

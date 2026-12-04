@@ -54,6 +54,8 @@ Windowsの合成データで同じ入力とseedによる2回の予測は完全�
 
 `models.baseline.train_predict` は学習と予測のDataFrame、順序付き特徴量名、target名、seedを受け取り、予測表、保存可能なLightGBMモデル、時間・資源記録を返す。`lightgbm==4.7.0` とpandasを使用する。
 
+固定baselineの既定値は15葉。合成の候補比較に限り、同じ学習処理へ明示的に7・15・31葉を渡せる。詳細は `builder-runner.md` を参照。
+
 変更記録（2026-12-05）: 合成データ試験とWindowsメモリ計測の修正を記録した。
 
 変更記録（2026-12-05）: 実データ断片の形式と再現性のsmoke結果を追加した。

@@ -142,14 +142,21 @@ def _overrides(workspace):
 
 
 @contextmanager
-def synthetic_test_session(parent, files):
-    """合成canary検査を通ったSDK sessionを返す。実Holdoutには未承認。"""
+def resume_synthetic_test_session(workspace, manifest, thread_id=None):
+    """保存済みworkspaceを検査してSDK sessionを開く。実Holdoutには未承認。"""
     if os.name != "nt":
         raise RuntimeError("this experimental boundary requires Windows MXC")
     docker = shutil.which("docker")
     if docker is None:
         raise RuntimeError("Docker client is required to test the daemon boundary")
-    workspace, manifest = stage(parent, files)
+    requested = Path(workspace)
+    info = requested.lstat()
+    if (not requested.is_absolute() or stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            or requested.resolve(strict=True) != requested):
+        raise ValueError("workspace path is not a canonical directory")
+    workspace = requested
+    verify_staged(workspace, manifest)
     canary_dir = workspace.parent / ("protected-canary-" + uuid.uuid4().hex)
     canary_dir.mkdir()
     secret = canary_dir / "canary.txt"
@@ -161,7 +168,10 @@ def synthetic_test_session(parent, files):
         config = CodexConfig(cwd=str(workspace), config_overrides=_overrides(workspace),
                              env={"NUMERAI_SANDBOX_CANARY": "synthetic only"})
         with Codex(config) as codex:
-            thread = codex.thread_start(cwd=str(workspace), approval_mode=ApprovalMode.deny_all)
+            thread = (codex.thread_resume(thread_id, cwd=str(workspace), approval_mode=ApprovalMode.deny_all)
+                      if thread_id else codex.thread_start(cwd=str(workspace), approval_mode=ApprovalMode.deny_all))
+            if thread_id and thread.id != thread_id:
+                raise RuntimeError("resumed a different thread")
             verify_mcp_scope(codex, thread)
             params = {"command": [sys._base_executable, "-B", "-c", PROBE, str(workspace / PUBLIC), str(secret),
                                   str(workspace / "__blocked_link__.txt"), str(listener.getsockname()[1]), docker],
@@ -179,3 +189,11 @@ def synthetic_test_session(parent, files):
         listener.close()
         secret.unlink(missing_ok=True)
         canary_dir.rmdir()
+
+
+@contextmanager
+def synthetic_test_session(parent, files):
+    """新規workspaceと合成canary検査済みSDK sessionを返す。"""
+    workspace, manifest = stage(parent, files)
+    with resume_synthetic_test_session(workspace, manifest) as session:
+        yield session
