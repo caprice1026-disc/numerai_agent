@@ -48,6 +48,16 @@ class Registry:
                 kind TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
                 size_bytes INTEGER NOT NULL, visibility TEXT NOT NULL, created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS attempts (
+                attempt_id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE NOT NULL,
+                trial_id TEXT NOT NULL REFERENCES trials(trial_id), stage TEXT NOT NULL,
+                status TEXT NOT NULL, external_job_id TEXT, result TEXT,
+                created_at TEXT NOT NULL, ended_at TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt
+                ON attempts(trial_id, stage) WHERE status IN ('reserved', 'running');
+            CREATE UNIQUE INDEX IF NOT EXISTS unique_external_job
+                ON attempts(external_job_id) WHERE external_job_id IS NOT NULL;
         """)
 
     def close(self):
@@ -160,3 +170,76 @@ class Registry:
         except OSError:
             return False
         return size == row[2] and digest.hexdigest() == row[1]
+
+    def reserve_attempt(self, attempt_id, idempotency_key, trial_id, stage, external_job_id):
+        for value, name in ((attempt_id, "attempt_id"), (idempotency_key, "idempotency_key"),
+                            (trial_id, "trial_id"), (stage, "stage"), (external_job_id, "external_job_id")):
+            _identifier(value, name)
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self.connection.execute(
+                "SELECT attempt_id, trial_id, stage, external_job_id FROM attempts WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing:
+                if existing != (attempt_id, trial_id, stage, external_job_id):
+                    raise ValueError("idempotency key already has different content")
+            else:
+                self.connection.execute(
+                    "INSERT INTO attempts VALUES (?, ?, ?, ?, 'reserved', ?, NULL, ?, NULL)",
+                    (attempt_id, idempotency_key, trial_id, stage, external_job_id, _now()),
+                )
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def start_attempt(self, attempt_id, external_job_id):
+        _identifier(external_job_id, "external_job_id")
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute(
+                "SELECT status, external_job_id FROM attempts WHERE attempt_id = ?", (attempt_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("unknown attempt")
+            if row == ("running", external_job_id):
+                pass
+            elif row == ("reserved", external_job_id):
+                self.connection.execute("UPDATE attempts SET status = 'running' WHERE attempt_id = ?", (attempt_id,))
+            else:
+                raise ValueError("attempt already started or finished with different information")
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def finish_attempt(self, attempt_id, status, result):
+        if status not in ("succeeded", "failed", "interrupted", "cancelled") or not isinstance(result, dict):
+            raise ValueError("invalid terminal status or result")
+        encoded = _json(result)
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute("SELECT status, result FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            if row is None:
+                raise ValueError("unknown attempt")
+            if row == (status, encoded):
+                pass
+            elif row[0] == "running" or (row[0] == "reserved" and status == "cancelled"):
+                self.connection.execute("UPDATE attempts SET status = ?, result = ?, ended_at = ? WHERE attempt_id = ?",
+                                        (status, encoded, _now(), attempt_id))
+            else:
+                raise ValueError("attempt is not in a compatible active state")
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def get_attempt(self, attempt_id):
+        row = self.connection.execute(
+            "SELECT idempotency_key, trial_id, stage, status, external_job_id, result, created_at, ended_at "
+            "FROM attempts WHERE attempt_id = ?", (attempt_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("unknown attempt")
+        return dict(zip(("idempotency_key", "trial_id", "stage", "status", "external_job_id", "result", "created_at", "ended_at"),
+                        (*row[:5], json.loads(row[5]) if row[5] is not None else None, *row[6:])))

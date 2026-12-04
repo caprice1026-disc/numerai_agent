@@ -1,9 +1,11 @@
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import tempfile
+import sqlite3
 import unittest
 
 from registry.store import Registry
+from registry.artifacts import store_file
 
 
 class RegistryTests(unittest.TestCase):
@@ -70,6 +72,40 @@ class RegistryTests(unittest.TestCase):
             list(executor.map(lambda _: start(), range(2)))
         self.assertEqual(len(self.registry.events("t1")), 2)
         self.assertEqual(self.registry.get_trial("t1")["state"], "running")
+
+    def test_content_addressed_copy_is_idempotent_and_detects_corruption(self):
+        source = Path(self.directory.name) / "source"
+        source.write_bytes(b"original")
+        root = Path(self.directory.name) / "artifacts"
+        first = store_file(source, root)
+        self.assertEqual(first, store_file(source, root))
+        source.write_bytes(b"different")
+        second = store_file(source, root)
+        self.assertNotEqual(first["sha256"], second["sha256"])
+        Path(first["path"]).write_bytes(b"corrupted")
+        source.write_bytes(b"original")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            store_file(source, root)
+        self.assertEqual(len(list(root.glob(".pending-*"))), 0)
+
+    def test_attempt_reservation_survives_restart_and_prevents_duplicate_launch(self):
+        self.registry.register_trial("t1", {"hypothesis": "test"})
+        self.registry.reserve_attempt("a1", "request-1", "t1", "train", "job-1")
+        reopened = Registry(self.path)
+        try:
+            self.assertEqual(reopened.get_attempt("a1")["external_job_id"], "job-1")
+            reopened.reserve_attempt("a1", "request-1", "t1", "train", "job-1")
+            with self.assertRaises(sqlite3.IntegrityError):
+                reopened.reserve_attempt("a2", "request-2", "t1", "train", "job-2")
+            reopened.start_attempt("a1", "job-1")
+            reopened.start_attempt("a1", "job-1")
+            reopened.finish_attempt("a1", "failed", {"reason": "timeout"})
+            reopened.finish_attempt("a1", "failed", {"reason": "timeout"})
+            reopened.reserve_attempt("a2", "request-2", "t1", "train", "job-2")
+            self.assertEqual(reopened.get_attempt("a1")["status"], "failed")
+            self.assertEqual(reopened.get_attempt("a2")["status"], "reserved")
+        finally:
+            reopened.close()
 
 
 if __name__ == "__main__":
