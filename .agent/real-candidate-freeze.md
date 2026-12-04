@@ -1,0 +1,56 @@
+# 実データで学習した baseline を将来評価用に固定する
+
+この計画は PLANS.md に従って更新する。
+
+## 目的
+
+すでに実データの技術試験で作った baseline を、将来の未成熟ラベルが確定する前に再利用できる候補として識別する。新たな学習・提出は行わず、元の学習入力、実行記録、モデル、特徴量の順序を照合して７部品を固定する。この操作は性能や昇格を証明しない。
+
+## Progress
+
+- [x] (2026-12-05) 元の実データ学習 job の設定 fingerprint、出力モデルのハッシュ、登録済み artifact を再学習せず照合した。
+- [x] (2026-12-05) 元の成果物から候補を作り、構成と学習の記録を固定した。
+- [x] (2026-12-05) 再実行時に同じ候補を返し、別コピーで入力を改変すると拒否することを確認した。
+
+## Surprises & Discoveries
+
+元の job は 2003-01-03〜2004-03-19 の train 部分と 2026-12-03 の live 特徴量を読んでいる。保存済み worker と baseline のコードでは、学習は train の特徴量と成熟済み target だけを使い、live は予測に使う。ただし live round が開いてから実行したため、当時の提出再現でも将来成績でもない。現在取得した過去データが過去の各時点に公開されていた証拠もない。
+
+## Decision Log
+
+- 判断: 既存モデルの hash と元 job の記録を確認し、新しい候補にはモデル、前処理、特徴量、推論コード、依存関係、中立化、アンサンブルの実体を保存する。理由: ハッシュの自己申告だけを候補にしないため。日付: 2026-12-05、Codex。
+- 判断: 作成時刻より前の live 予測を正式な将来評価や提出として扱わない。理由: round 開始後の技術試験だったため。日付: 2026-12-05、Codex。
+
+## Outcomes & Retrospective
+
+2026-12-04 23:30:58 UTC に、候補 ID `0007c45ec542957da7d5073ea0e805e996286f58581b57378f7dee83e6bb0fae` を固定した。元の 200,395 行の snapshot から作り直した training 入力が保存された job 入力と完全一致し、job fingerprint と出力モデルの SHA-256 も一致した。対象は100数値特徴量、target は `target_jupiter_60`。この候補には正式な未露出 Holdout、独立review、将来成績の証拠がなく、提出の承認もない。
+
+## Context and Orientation
+
+`runs/real-live-1413-20261205-v3/registry.sqlite` は既存の試行、Docker job と成果物の hash を記録する。`orchestrator/container_runner.py` は終了済み job の条件 fingerprint を再照合し、再実行せず結果を返せる。`evaluation/candidate.py` は７つの Registry 成果物から候補 ID を作り、ファイルを再検証する。入力と出力は `runs/` に保存され Git には含まれない。
+
+## Plan of Work
+
+既存の train snapshot、features metadata、元モデルと訓練 report を各 Registry の hash と照合する。終了済み Docker job の入力 fingerprint と出力モデルも照合する。report に記録した順序とモデル内の feature 順序が一致することを確認し、現在の固定推論コードとパッケージ化コードの hash、Python と依存版、追加変換なしの設定を候補の７成果物として新しい Registry へ保存する。元試行 ID、入力 snapshot、image ID、元モデルと job の記録を候補 trial の定義に残す。既存結果と違う場合は上書きせず失敗する。
+
+## Concrete Steps
+
+リポジトリ直下で `.\.venv\Scripts\python.exe -m orchestrator.freeze_real_candidate runs/real-live-1413-20261205-v3 runs/real-frozen-baseline-20261205` を実行する。既存 Docker image の検査は必要だがコンテナは再起動しない。同じコマンドを再実行して同じ候補を返すことを確かめる。
+
+## Validation and Acceptance
+
+候補 ID が７成果物の実体から計算され、元モデル、順序と依存バージョンが元の学習記録に一致する。元入力や保存済みファイルが変更されたら拒否し、新しい学習 job を開始しない。結果は実データで学習した技術 baseline にすぎず、将来の live 成績、独立 Holdout、提出やモデル昇格を意味しない。
+
+## Idempotence and Recovery
+
+出力は新しい固定ディレクトリ内に作る。同じ内容の再実行は同じ候補を返し、異なる内容の既存ファイルや trial 定義は拒否する。途中失敗した場合は同じ hash のファイルだけ再利用し、上書きしない。SQLite 作成直後で trial 登録前に停止した場合は既存 DB の所有を証明できないため、新しい出力ディレクトリを使う。Git と Numerai のリモート状態は変更しない。
+
+## Artifacts and Notes
+
+候補の Registry と７部品は `runs/real-frozen-baseline-20261205/` に保存した。初回の検証では source job fingerprint の手入力を誤って拒否されたが、実際の保存値を再確認して修正し、出力ディレクトリが作られていなかったことを確認した後に実行した。元の Registry を読み取り専用で扱い、改変した別コピーを拒否する実データ統合テストは `Ran 1 test in 2.823s`、`OK`。元 DB のハッシュが変わらず、再実行では同じ候補 ID を返し、学習 job は再起動していない。
+
+## Interfaces and Dependencies
+
+既存の Registry、CandidateFiles、Docker runner、LightGBM、Parquet metadata と標準ライブラリを使う。候補の評価には別途、未露出データ・時点整合性・独立review・保護境界が必要であり、実装済み提出台帳は未検証の review を拒否する。
+
+2026-12-05 更新: 保存済み入力の実体と job fingerprint を照合し、実データ baseline の候補 ID、再実行と改変拒否の結果を記録した。
