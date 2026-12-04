@@ -59,9 +59,9 @@ def verify_thread_identity(codex, thread_id, role, parent_id):
             "parent_thread_id": thread.parent_thread_id, "forked_from_id": thread.forked_from_id}
 
 
-def run_turn(thread, prompt, timeout_seconds=120):
+def run_turn(thread, prompt, timeout_seconds=120, output_schema=SCHEMA):
     """期限時にturnの中断を要求し、返却状態を確認する。"""
-    handle = thread.turn(prompt, output_schema=SCHEMA)
+    handle = thread.turn(prompt, output_schema=output_schema)
     timed_out = threading.Event()
     interrupt_errors = []
 

@@ -47,6 +47,8 @@ Python 3.10.9のWindows環境で確認した依存関係は `requirements.lock` 
 
 学習をネットワークなしのDocker containerで実行する合成試験には `python -m orchestrator.isolated_toy <出力先> <信頼済みimage ID>` を使う。入力には学習ラベルと検証featureだけを渡し、検証targetの採点はホスト側で行う。imageの構築・再開手順と未完成の境界は [.agent/isolated-toy-campaign.md](.agent/isolated-toy-campaign.md) を参照する。
 
+Codexの3役と新規Reviewerも接続する合成試験は `python -m orchestrator.agent_toy <出力先> <信頼済みimage ID>` で実行する。SDK認証と利用枠が必要で、未確定のSDK要求は自動で再送しない。子agentの使用量、金額上限、実データの隔離は未確立であり、本格的な自動研究や昇格処理ではない。手順は [.agent/agent-toy-loop.md](.agent/agent-toy-loop.md) を参照。
+
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。
 
 学習データ、モデル重み、APIキー、SQLite実体、保護対象の評価結果はGitに入れない。研究環境とHoldout・Deploymentのアクセス境界は、実際の実行基盤で実装する。ディレクトリ名やエージェントへの文章だけでは権限は分離されない。

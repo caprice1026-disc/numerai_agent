@@ -31,7 +31,9 @@ def _put(path, content):
             stream.write(content)
 
 
-def run(directory, image_id):
+def run(directory, image_id, transform="invert"):
+    if transform not in ("identity", "invert"):
+        raise ValueError("unsupported synthetic transform")
     root = Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=True)
     inputs = root / "input"
@@ -62,7 +64,7 @@ def run(directory, image_id):
     try:
         budget = Budget(registry)
         budget.configure(TRIAL, {"trials": 1, "wall_seconds": 120})
-        registry.register_trial(TRIAL, {"synthetic": True, "image": image_id, "code_sha256": code_hash.hexdigest()})
+        registry.register_trial(TRIAL, {"synthetic": True, "image": image_id, "transform": transform, "code_sha256": code_hash.hexdigest()})
         state = registry.get_trial(TRIAL)["state"]
         if state == "succeeded":
             if not all(registry.verify_artifact(name) for name in ARTIFACTS):
@@ -84,7 +86,8 @@ def run(directory, image_id):
         predictions = pd.read_csv(outputs / "predictions.csv")
         predictions["date"] = pd.to_datetime(predictions["date"], utc=True, errors="raise")
         candidate = predictions.copy()
-        candidate["prediction"] = -candidate["prediction"]
+        if transform == "invert":
+            candidate["prediction"] = -candidate["prediction"]
         targets = validation[keys + ["target_jupiter_60"]].rename(columns={"target_jupiter_60": "target"})
         metrics = score(targets, candidate, predictions, "toy-corr-v1")
         with tempfile.TemporaryDirectory(dir=root) as temporary:

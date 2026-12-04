@@ -1,6 +1,6 @@
 # 研究ループと実行契約
 
-状態：採用方針に基づく詳細設計案。状態機械、SDK接続、学習runnerは未実装。
+状態：採用方針に基づく詳細設計案。Registry、SDKの役割確認、隔離runnerと、それらをつなぐ合成試行の一部は実装済み。本番研究の状態機械・情報境界・予算強制は未完成。
 
 関連：[構成](architecture.md)・[Codex実行基盤](codex-runtime.md)・[評価とHoldout](evaluation-and-holdout.md)・[実装計画](implementation-plan.md)
 
