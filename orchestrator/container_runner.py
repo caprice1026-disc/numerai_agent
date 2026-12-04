@@ -65,7 +65,7 @@ def execute(registry, attempt_id, image_id, input_dir, output_dir, command, cpu,
         raise ValueError("cpu must be positive and finite")
     if type(memory_mb) is not int or memory_mb <= 0 or type(timeout_seconds) is not int or timeout_seconds <= 0:
         raise ValueError("memory and timeout must be positive integers")
-    spec = {"image": image_id, "input": str(path), "input_sha256": _input_digest(path),
+    spec = {"runner_spec_version": 3, "image": image_id, "input": str(path), "input_sha256": _input_digest(path),
             "output": str(output), "command": command, "cpu": cpu,
             "memory_mb": memory_mb, "timeout_seconds": timeout_seconds}
     fingerprint = hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -87,6 +87,9 @@ def execute(registry, attempt_id, image_id, input_dir, output_dir, command, cpu,
             "create", "--name", name, "--label", f"numerai.spec_sha256={fingerprint}",
             "--label", f"numerai.attempt_id={attempt_id}",
             "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+            "--env", "OMP_NUM_THREADS=1", "--env", "OPENBLAS_NUM_THREADS=1", "--env", "MKL_NUM_THREADS=1",
+            "--env", "NUMEXPR_NUM_THREADS=1", "--env", "MPLCONFIGDIR=/tmp/matplotlib",
             "--pids-limit", "32", "--memory", f"{memory_mb}m", "--cpus", str(cpu), "--user", "65534:65534",
             "--mount", f"type=bind,source={path},target=/input,readonly",
             "--mount", f"type=bind,source={output},target=/output", image_id, *command, check=False,

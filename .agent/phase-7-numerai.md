@@ -60,7 +60,7 @@ GraphQL introspectionで `computePickles` はvalidation・diagnostics・trigger�
 
 `deployment.numerai.read_model_state` を実アカウントで呼び、round 1413、upload 0件、submission 0件を取得した。外部変更は実行していない。状態値の意味と非空データの実応答は未確認。
 
-公式commitから構築したPython 3.13 containerで合成LightGBMモデルを学習し、`deployment.package.package_model` でhashとPython・LightGBM・cloudpickleの版を検証してpickle化した。ネットワークなし、非root、1 CPU、4GB、入力read-onlyの別containerで公式 `predict.py` にローカル合成featureとbenchmarkを与え、3銘柄のindexに対応した0〜1の予測CSVが生成された。実モデルやNumeraiへの提出は未実施。
+公式commitから構築したPython 3.13 containerで合成LightGBMモデルを学習し、`deployment.package.package_model` でhashとPython・LightGBM・cloudpickleの版を検証してpickle化した。ネットワークなし、非root、1 CPU、4GB、入力read-onlyの別containerで公式 `predict.py` にローカル合成featureとbenchmarkを与え、3銘柄のindexに対応した0〜1の予測CSVが生成された。別containerの起動と終了は実装したrunnerとSQLite attemptを通して確認した。実モデルやNumeraiへの提出は未実施。
 
 `deployment.ledger.DeploymentLedger` はpass済みと記録された候補のみ要求登録を許し、同一モデル枠・roundの同時要求と送信権の重複取得を拒否する。送信結果不明のまま自動再送せず、遠隔IDと観測を後から保存できる。現時点では証拠のOS境界、packageと凍結候補の実体照合、実送信・遠隔terminal判定を実装していないため、この台帳単体を提出許可とみなさない。
 
@@ -75,3 +75,5 @@ GraphQL introspectionで `computePickles` はvalidation・diagnostics・trigger�
 変更記録（2026-12-05）: 送信要求の重複防止とunknown状態の合成試験を記録した。
 
 変更記録（2026-12-05）: APIの実runtime tagと同じ公式commitから作った環境で、合成pickleの公式predict.py実行を検証した。
+
+変更記録（2026-12-05）: 公式predict.pyの実行を隔離runnerとattempt台帳に接続して試験した。

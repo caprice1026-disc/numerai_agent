@@ -4,8 +4,12 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import uuid
 
 import pandas as pd
+
+from orchestrator.container_runner import execute
+from registry.store import Registry
 
 
 @unittest.skipUnless(os.environ.get("NUMERAI_TEST_HOSTED") == "1", "Numerai runtime integration is opt-in")
@@ -50,11 +54,22 @@ live[['numerai_ticker', 'date']].to_parquet(work / 'benchmark.parquet')
             output_dir.mkdir()
             for name in ("predict.pkl", "live.parquet", "benchmark.parquet"):
                 shutil.copy2(root / name, input_dir / name)
-            subprocess.run(common + ["--mount", f"type=bind,source={input_dir},target=/input,readonly",
-                                     "--mount", f"type=bind,source={output_dir},target=/output", image,
-                                     "--model", "/input/predict.pkl", "--dataset", "/input/live.parquet",
-                                     "--benchmarks", "/input/benchmark.parquet", "--output_dir", "/output"],
-                           check=True, capture_output=True, timeout=120)
+            image_id = subprocess.check_output(["docker", "image", "inspect", image, "--format", "{{.Id}}"], text=True).strip()
+            name = "numerai-hosted-test-" + uuid.uuid4().hex
+            registry = Registry(root / "registry.sqlite")
+            try:
+                registry.register_trial("synthetic", {"test": True})
+                registry.reserve_attempt("inference", "request", "synthetic", "inference", name)
+                result = execute(registry, "inference", image_id, input_dir, output_dir,
+                                 ["--model", "/input/predict.pkl", "--dataset", "/input/live.parquet",
+                                  "--benchmarks", "/input/benchmark.parquet", "--output_dir", "/output"],
+                                 1, 4096, 90)
+                if result["exit_code"] != 0:
+                    logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True, errors="replace", check=False)
+                    self.fail(f"official runtime failed: {logs.stdout}\n{logs.stderr}")
+            finally:
+                registry.close()
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
             outputs = list(output_dir.glob("live_predictions-*.csv"))
             self.assertEqual(len(outputs), 1)
             result = pd.read_csv(outputs[0])

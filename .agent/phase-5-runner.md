@@ -49,6 +49,8 @@ DBの予約とDockerの状態を先に照合する。開始済み記録のcontai
 
 合成入力のみをread-only mountしたcontainerで、外部接続の失敗と保護pathが見えないことを確認した。Docker 29.8.2、ローカルpython imageで、runnerの正常出力、再実行時の同一結果、終了直後の障害から二重起動せず回収、異なる同名containerの拒否、timeout後のexitedを確認した。Windows Python 3.10ではDockerの8桁以上の小数秒を直接読めず、精度を6桁に正規化してから再試験した。
 
+公式Numerai Python 3.13 imageでは、pids上限32のまま数値ライブラリが大量のスレッドを作り `libgomp: Thread creation failed` となった。OpenMP、OpenBLAS、MKL、NumExprを1スレッドに固定し、書き込み可能な一時領域を設けて再試験したところ、runner経由の公式predict.pyが合成データで正常終了した。
+
 入力hashは起動前に計算するが、read-only bind mountはhost側の書き換えを防がない。入力を実験中に不変にするOS権限と、controller不在時の期限監視は未実装。入力には保護対象を含めないことが前提。
 
 ## インターフェースと依存
@@ -56,3 +58,5 @@ DBの予約とDockerの状態を先に照合する。開始済み記録のcontai
 `orchestrator.container_runner` は標準ライブラリのsubprocessとDocker CLI、既存の `Registry` を使用する。job IDを一意に予約し、imageはローカルに存在する不変IDを指定する。
 
 変更記録（2026-12-05）: 起動権の競合と復旧時の二重実行を避けるため、再開時のcreatedは手動照合が必要な状態とし、実Dockerの結果と制限を記録した。
+
+変更記録（2026-12-05）: 公式runtimeとの結合試験により数値ライブラリのスレッド数と一時領域を固定した。
