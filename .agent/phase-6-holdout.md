@@ -53,6 +53,8 @@
 
 判定に使った詳細receiptはqueryの状態変更と同じtransactionでDBに保存し、hashを照合して取得できる。現段階では研究側と同じDBを使うため、OS隔離なしに実Holdoutの詳細を入れない。
 
+合成モデルを公式Numerai runtimeと隔離runnerで実行し、正解を含まない入力から得た予測をhost側の固定scorerで合成targetと照合し、合成policyと模擬reviewによるgateまで結合試験した。候補のcomponent hashとreview receiptは試験用であり、実artifactの同一性やreview主体を検証したものではない。
+
 ## インターフェースと依存
 
 `evaluation.holdout.HoldoutLedger` は `Registry` のSQLite接続を使う。`freeze_candidate` は必須artifactのSHA-256からcandidate IDを作る。`register_cohort` と `reserve` はトランザクション内で検証する。
@@ -62,3 +64,5 @@
 変更記録（2026-12-05）: 固定policy・review・metricsに基づく機械判定を追加し、未接続の信頼境界を明示した。
 
 変更記録（2026-12-05）: 露出履歴のsnapshot、後からの露出による無効化、旧cohortの監査経路を追加した。
+
+変更記録（2026-12-05）: 合成feature-only推論から固定scorerとgateまでの結合試験を追加した。

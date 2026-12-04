@@ -9,6 +9,8 @@ import uuid
 import pandas as pd
 
 from orchestrator.container_runner import execute
+from evaluation.holdout import COMPONENTS, HoldoutLedger, policy_hash
+from evaluation.scorer import score
 from registry.store import Registry
 
 
@@ -39,7 +41,7 @@ digest = hashlib.sha256(model_path.read_bytes()).hexdigest()
 runtime = {'python': '3.13', 'lightgbm': '4.5.0', 'cloudpickle': '3.1.2'}
 package_model(model_path, digest, features, [], work / 'predict.pkl', runtime)
 live = pd.DataFrame({'numerai_ticker': ['A', 'B', 'C'], 'date': ['2026-01-01'] * 3,
-                     'feature_a': [10, 20, 30], 'feature_b': [70, 60, 50]})
+                     'feature_a': [10, 40, 70], 'feature_b': [70, 40, 10]})
 live.to_parquet(work / 'live.parquet')
 live[['numerai_ticker', 'date']].to_parquet(work / 'benchmark.parquet')
 '''
@@ -75,6 +77,28 @@ live[['numerai_ticker', 'date']].to_parquet(work / 'benchmark.parquet')
             result = pd.read_csv(outputs[0])
             self.assertEqual(result["numerai_ticker"].tolist(), ["A", "B", "C"])
             self.assertTrue(result["prediction"].between(0, 1).all())
+            keys = {"date": ["2026-01-01"] * 3, "numerai_ticker": ["A", "B", "C"]}
+            targets = pd.DataFrame({**keys, "target": [0.0, 0.5, 1.0]})
+            baseline = pd.DataFrame({**keys, "prediction": [1.0, 0.5, 0.0]})
+            candidate = result[["date", "numerai_ticker", "prediction"]]
+            metrics = score(targets, candidate, baseline, "synthetic-v1")
+            registry = Registry(root / "registry.sqlite")
+            try:
+                holdout = HoldoutLedger(registry)
+                candidate_id = holdout.register_candidate(dict.fromkeys(COMPONENTS, "a" * 64))
+                policy = {"min_dates": 1, "min_mean_difference": 0.0, "min_yearly_difference": 0.0,
+                          "scorer_version": "synthetic-v1", "numerai_tools_version": metrics["numerai_tools_version"]}
+                cohort = {"start": "2026-01-01", "end": "2026-01-01", "label_start": "2026-01-02",
+                          "label_end": "2026-04-01", "target": "target_jupiter_60", "dataset_sha256": "b" * 64,
+                          "coverage_sha256": metrics["key_sha256"], "policy_sha256": policy_hash(policy),
+                          "exposure_history_sha256": holdout.exposure_history_hash(), "max_queries": 1}
+                holdout.register_cohort("synthetic-holdout", cohort)
+                query = holdout.reserve("synthetic-holdout", candidate_id)
+                self.assertTrue(holdout.claim(query, "synthetic-score-job"))
+                review = {"candidate_id": candidate_id, "approved": True, "receipt_sha256": "c" * 64}
+                self.assertEqual(holdout.finish(query, policy, review, metrics), "pass")
+            finally:
+                registry.close()
 
 
 if __name__ == "__main__":
