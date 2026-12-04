@@ -1,0 +1,73 @@
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from deployment.ledger import DeploymentLedger
+from evaluation.holdout import COMPONENTS, HoldoutLedger, policy_hash
+from registry.store import Registry
+
+
+class DeploymentLedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "registry.sqlite"
+        self.registry = Registry(self.path)
+        self.addCleanup(self.registry.close)
+        holdout = HoldoutLedger(self.registry)
+        self.candidate = holdout.register_candidate(dict.fromkeys(COMPONENTS, "a" * 64))
+        policy = {"min_dates": 1, "min_mean_difference": 0.01, "min_yearly_difference": -0.1,
+                  "scorer_version": "v1", "numerai_tools_version": "0.4.3"}
+        cohort = {"start": "2020-01-01", "end": "2020-12-31", "label_start": "2020-01-02",
+                  "label_end": "2021-03-31", "target": "target_jupiter_60", "dataset_sha256": "b" * 64,
+                  "coverage_sha256": "c" * 64, "policy_sha256": policy_hash(policy),
+                  "exposure_history_sha256": "e" * 64, "max_queries": 1}
+        holdout.register_cohort("cohort", cohort)
+        self.query = holdout.reserve("cohort", self.candidate)
+        holdout.claim(self.query, "scorer-job")
+        review = {"candidate_id": self.candidate, "approved": True, "receipt_sha256": "f" * 64}
+        metrics = {"key_sha256": "c" * 64, "spec_version": "v1", "numerai_tools_version": "0.4.3",
+                   "daily": [{"date": "2020-04-01", "count": 3, "candidate": 0.2, "baseline": 0.1, "difference": 0.1}],
+                   "mean_difference": 0.1, "yearly_mean_difference": {"2020": 0.1}}
+        holdout.finish(self.query, policy, review, metrics)
+        self.ledger = DeploymentLedger(self.registry)
+
+    def prepare(self, request_id="request"):
+        self.ledger.prepare(request_id, "model", 1413, self.candidate, self.query, "d" * 64, {"runtime": "v1"})
+
+    def test_unknown_send_cannot_be_reclaimed_and_remote_can_be_reconciled(self):
+        self.prepare()
+        self.prepare()
+        self.assertTrue(self.ledger.claim_send("request"))
+        self.ledger.mark_unknown("request")
+        self.assertFalse(self.ledger.claim_send("request"))
+        self.ledger.record_observation("request", "obs", {"remote_status": "unknown"})
+        self.ledger.record_remote_id("request", "remote-1")
+        self.ledger.record_remote_id("request", "remote-1")
+        self.assertEqual(self.ledger.get_request("request")["state"], "tracking")
+        self.assertEqual(len(self.ledger.observations("request")), 1)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.prepare("other")
+
+    def test_same_request_has_only_one_send_claim(self):
+        self.prepare()
+
+        def claim(_):
+            registry = Registry(self.path)
+            try:
+                return DeploymentLedger(registry).claim_send("request")
+            finally:
+                registry.close()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            self.assertEqual(sorted(executor.map(claim, range(2))), [False, True])
+
+    def test_unpassed_candidate_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "passed holdout"):
+            self.ledger.prepare("bad", "model", 1413, "0" * 64, self.query, "d" * 64, {"runtime": "v1"})
+
+
+if __name__ == "__main__":
+    unittest.main()

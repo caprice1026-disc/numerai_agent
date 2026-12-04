@@ -1,6 +1,6 @@
 # Numerai Deployment
 
-状態：Numeraiのuploadとsubmissionを読み取るadapterを実装し、実アカウントの空の応答を確認済み。提出と復旧の管理は未実装。
+状態：Numeraiのuploadとsubmissionを読み取るadapterと送信要求の台帳を実装し、実アカウントの空の応答を確認済み。package照合、実送信と遠隔terminal判定は未実装。
 
 NumerAPI/MCP adapter、モデル登録、提出、remote状態の照合を実装する。
 

@@ -9,8 +9,8 @@
 ## 進捗
 
 - [x] (2026-12-05) 実アカウントでround、モデル枠数、model upload runtimeの一覧応答を読み取り確認した。
-- [ ] 実API schemaに合わせた読み取りadapterを実装した。残りは提出状態の台帳。
-- [ ] 同一モデル枠・roundの重複送信防止、timeout後の照合と遠隔terminal状態を試験する。
+- [ ] 実API schemaに合わせた読み取りadapterと送信要求の台帳を実装した。残りは実upload・遠隔状態判定との接続。
+- [ ] 同一モデル枠・roundの同時要求防止、送信権の同時claim、timeout後の不明状態と遠隔ID照合を合成試験した。残りは実APIのterminal状態の照合。
 - [ ] 凍結・昇格済み候補の推論をホスト条件で検証し、提出とlive監視を行う。
 
 ## 発見
@@ -53,6 +53,8 @@ GraphQL introspectionで `computePickles` はvalidation・diagnostics・trigger�
 
 `deployment.numerai.read_model_state` を実アカウントで呼び、round 1413、upload 0件、submission 0件を取得した。外部変更は実行していない。状態値の意味と非空データの実応答は未確認。
 
+`deployment.ledger.DeploymentLedger` はpass済みと記録された候補のみ要求登録を許し、同一モデル枠・roundの同時要求と送信権の重複取得を拒否する。送信結果不明のまま自動再送せず、遠隔IDと観測を後から保存できる。現時点では証拠のOS境界、packageと凍結候補の実体照合、実送信・遠隔terminal判定を実装していないため、この台帳単体を提出許可とみなさない。
+
 ## インターフェースと依存
 
 `numerapi==3.1.1` を使用する。取得済みSDKの `submission_ids(model_id)`、`model_upload(file_path, tournament, model_id, data_version, docker_image)`、`diagnostics(model_id, diagnostics_id)` の署名を確認した。返却値と状態の意味は実schemaで個別に検証する。
@@ -60,3 +62,5 @@ GraphQL introspectionで `computePickles` はvalidation・diagnostics・trigger�
 変更記録（2026-12-05）: 読み取りschemaと対象モデル枠の実応答、SDKのupload実装の制限を記録した。
 
 変更記録（2026-12-05）: 状態を推測せずに返す読み取りadapterと空の実応答確認を記録した。
+
+変更記録（2026-12-05）: 送信要求の重複防止とunknown状態の合成試験を記録した。

@@ -1,0 +1,142 @@
+"""提出要求とremote照合の状態を重複なく保存する。"""
+
+import json
+
+from evaluation.holdout import _hash
+from registry.store import _identifier, _json, _now
+
+
+class DeploymentLedger:
+    def __init__(self, registry):
+        self.connection = registry.connection
+        self.connection.executescript("""
+            CREATE TABLE IF NOT EXISTS deployment_requests (
+                request_id TEXT PRIMARY KEY, model_id TEXT NOT NULL, round_number INTEGER NOT NULL,
+                candidate_id TEXT NOT NULL, holdout_query_id TEXT NOT NULL,
+                package_sha256 TEXT NOT NULL, spec TEXT NOT NULL, state TEXT NOT NULL,
+                remote_id TEXT UNIQUE, created_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS one_active_deployment
+                ON deployment_requests(model_id, round_number)
+                WHERE state IN ('prepared', 'sending', 'unknown', 'tracking');
+            CREATE TABLE IF NOT EXISTS deployment_observations (
+                observation_id TEXT PRIMARY KEY, request_id TEXT NOT NULL REFERENCES deployment_requests(request_id),
+                observation TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+        """)
+
+    def prepare(self, request_id, model_id, round_number, candidate_id, holdout_query_id, package_sha256, spec):
+        for value, name in ((request_id, "request_id"), (model_id, "model_id"), (holdout_query_id, "holdout_query_id")):
+            _identifier(value, name)
+        if type(round_number) is not int or round_number <= 0 or not _hash(candidate_id) or not _hash(package_sha256):
+            raise ValueError("invalid round or artifact hash")
+        if not isinstance(spec, dict) or not spec:
+            raise ValueError("deployment spec must be a non-empty object")
+        encoded = _json(spec)
+        content = (model_id, round_number, candidate_id, holdout_query_id, package_sha256, encoded)
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self.connection.execute(
+                "SELECT model_id, round_number, candidate_id, holdout_query_id, package_sha256, spec "
+                "FROM deployment_requests WHERE request_id = ?", (request_id,)
+            ).fetchone()
+            if existing:
+                if existing != content:
+                    raise ValueError("request ID already has different content")
+            else:
+                result = self.connection.execute(
+                    "SELECT candidate_id, state, decision FROM holdout_queries WHERE query_id = ?", (holdout_query_id,)
+                ).fetchone()
+                if result != (candidate_id, "completed", "pass"):
+                    raise ValueError("candidate has no matching passed holdout")
+                self.connection.execute("INSERT INTO deployment_requests VALUES (?, ?, ?, ?, ?, ?, ?, 'prepared', NULL, ?)",
+                                        (request_id, *content, _now()))
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def claim_send(self, request_id):
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute("SELECT state FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
+            if row is None:
+                raise ValueError("unknown deployment request")
+            claimed = row[0] == "prepared"
+            if claimed:
+                self.connection.execute("UPDATE deployment_requests SET state = 'sending' WHERE request_id = ?", (request_id,))
+            self.connection.execute("COMMIT")
+            return claimed
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def mark_unknown(self, request_id):
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute("SELECT state FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
+            if row is None or row[0] not in ("sending", "unknown"):
+                raise ValueError("request is not awaiting a send result")
+            if row[0] == "sending":
+                self.connection.execute("UPDATE deployment_requests SET state = 'unknown' WHERE request_id = ?", (request_id,))
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def record_remote_id(self, request_id, remote_id):
+        _identifier(remote_id, "remote_id")
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute("SELECT state, remote_id FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
+            if row == ("tracking", remote_id):
+                pass
+            elif row is not None and row[0] in ("sending", "unknown") and row[1] is None:
+                self.connection.execute("UPDATE deployment_requests SET state = 'tracking', remote_id = ? WHERE request_id = ?", (remote_id, request_id))
+            else:
+                raise ValueError("request cannot accept this remote ID")
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def record_observation(self, request_id, observation_id, observation):
+        _identifier(observation_id, "observation_id")
+        if not isinstance(observation, dict) or not observation:
+            raise ValueError("observation must be a non-empty object")
+        encoded = _json(observation)
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            state = self.connection.execute("SELECT state FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
+            if state is None or state[0] not in ("sending", "unknown", "tracking"):
+                raise ValueError("request is not ready for remote observations")
+            existing = self.connection.execute(
+                "SELECT request_id, observation FROM deployment_observations WHERE observation_id = ?", (observation_id,)
+            ).fetchone()
+            if existing:
+                if existing != (request_id, encoded):
+                    raise ValueError("observation ID already has different content")
+            else:
+                self.connection.execute("INSERT INTO deployment_observations VALUES (?, ?, ?, ?)",
+                                        (observation_id, request_id, encoded, _now()))
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def get_request(self, request_id):
+        row = self.connection.execute(
+            "SELECT model_id, round_number, candidate_id, holdout_query_id, package_sha256, spec, state, remote_id "
+            "FROM deployment_requests WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("unknown deployment request")
+        return dict(zip(("model_id", "round_number", "candidate_id", "holdout_query_id", "package_sha256", "spec", "state", "remote_id"),
+                        (*row[:5], json.loads(row[5]), *row[6:])))
+
+    def observations(self, request_id):
+        rows = self.connection.execute(
+            "SELECT observation_id, observation, created_at FROM deployment_observations WHERE request_id = ? ORDER BY rowid", (request_id,)
+        )
+        return [{"observation_id": observation_id, "observation": json.loads(content), "created_at": created_at}
+                for observation_id, content, created_at in rows]
