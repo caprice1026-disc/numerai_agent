@@ -1,0 +1,62 @@
+# Numeraiの提出状態を照合する
+
+この計画は `PLANS.md` に従って更新する。未検証の候補は提出しない。
+
+## 目的
+
+固定された候補とモデル枠、round、遠隔処理IDを関連付け、受理された提出と完了していないuploadを区別する。ネットワーク障害や再起動後に遠隔状態を確認してから処理する。
+
+## 進捗
+
+- [x] (2026-12-05) 実アカウントでround、モデル枠数、model upload runtimeの一覧応答を読み取り確認した。
+- [ ] 実API schemaに合わせた読み取りadapterを実装した。残りは提出状態の台帳。
+- [ ] 同一モデル枠・roundの重複送信防止、timeout後の照合と遠隔terminal状態を試験する。
+- [ ] 凍結・昇格済み候補の推論をホスト条件で検証し、提出とlive監視を行う。
+
+## 発見
+
+NumerAPI 3.1.1の `get_current_round`、`get_models`、`model_upload_docker_images` が認証付き接続で応答した。確認時のroundは1413、アカウントのモデル枠は1件、runtime一覧応答は7要素。remote uploadや提出は行っていない。
+
+GraphQL introspectionで `computePickles` はvalidation・diagnostics・triggerの各状態と割当先を、`submissions` はround番号、selected、受理数・提出数を返せることを確認した。対象モデル枠への読み取りqueryはエラーなしで、既存uploadとsubmissionはいずれも0件だった。`submission_ids()` の返却項目だけではroundや受理状態を確認できない。取得したNumerAPI 3.1.1の `model_upload` はストレージへのPUT応答を明示的に検証せずIDを返す実装のため、その返却のみではupload成功を証明しない。
+
+## 判断の記録
+
+2026-12-05。認証情報はGit外に保持し、読むだけの接続と外部への変更操作を区別する。現在の候補には固定評価・隔離・昇格の証拠が揃っていないため、実際の提出を開始しない。
+
+## 結果と振り返り
+
+作業中。単なるAPI接続は提出成功やroundへの割当の証明ではない。
+
+## 背景と配置
+
+`deployment/` は提出用のcredentialとadapter、`monitoring/` は処理状態と成熟後のスコアを扱う。研究agentへ提出credentialや全期間Diagnosticsを渡さない。NumerAPIはNumeraiの公式Python API clientである。
+
+## 作業手順
+
+固定候補のhash、対象model ID、round、送信要求、remote IDと状態を記録する。送信前に同じモデル枠・roundの既存要求とremote状態を照合する。タイムアウトで結果が不明なら新規送信せず、既存remote操作の照合を続ける。upload IDだけで成功を判断せず、validationと割当、対象roundの有効な提出を確認する。成果指標の確定前は未成熟状態を維持する。
+
+## 実行手順
+
+リポジトリ直下で `.venv/Scripts/python.exe -m unittest discover -s tests -v` を実行する。実APIの読み取り試験にはGit外のcredentialを使用し、秘密情報をログやGitに書かない。書き込み試験は適格な候補と回復処理の完成後に行う。
+
+## 検証と受入
+
+再試行時に重複提出せず、remoteの成功・失敗・不明を区別できる。タイムアウト直後に送信が完了していたケースを再現して照合する。対象roundのvalid submission、model hash、状態推移を追跡し、成熟したlive scoreは未確定値と区別する。
+
+## 再実行と復旧
+
+読み取り操作は繰り返せる。書き込み結果が不明な場合は新しい提出を行わず、remote ID・モデル枠・round・要求履歴を使って照合する。
+
+## 証拠
+
+実アカウントで `get_current_round()` は1413、`get_models()` は1件、`model_upload_docker_images()` は7要素の辞書を返した。
+
+`deployment.numerai.read_model_state` を実アカウントで呼び、round 1413、upload 0件、submission 0件を取得した。外部変更は実行していない。状態値の意味と非空データの実応答は未確認。
+
+## インターフェースと依存
+
+`numerapi==3.1.1` を使用する。取得済みSDKの `submission_ids(model_id)`、`model_upload(file_path, tournament, model_id, data_version, docker_image)`、`diagnostics(model_id, diagnostics_id)` の署名を確認した。返却値と状態の意味は実schemaで個別に検証する。
+
+変更記録（2026-12-05）: 読み取りschemaと対象モデル枠の実応答、SDKのupload実装の制限を記録した。
+
+変更記録（2026-12-05）: 状態を推測せずに返す読み取りadapterと空の実応答確認を記録した。
