@@ -15,6 +15,12 @@ from registry.store import _identifier
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def feature_parquet(data, features) -> bytes:
+    frame = data.loc[:, ["date", "numerai_ticker"] + features].copy(deep=False)
+    frame.attrs = {}
+    return frame.to_parquet(index=False)
+
+
 def run(registry, trial_id, query_id, image_id, directory, data, candidate, baseline, features, missing_features, runtime):
     """正解列を渡さず推論し、予測と実行証拠を返す。実 Holdout の隔離証明ではない。"""
     _identifier(trial_id, "trial_id")
@@ -23,7 +29,7 @@ def run(registry, trial_id, query_id, image_id, directory, data, candidate, base
     if (not isinstance(data, pd.DataFrame) or data.empty or not data.columns.is_unique
             or not isinstance(features, list) or not features
             or any(not isinstance(name, str) or not name.startswith("feature_") for name in features)
-            or len(features) != len(set(features)) or not set(keys + features).issubset(data.columns)):
+            or len(features) != len(set(features)) or set(data.columns) != set(keys + features)):
         raise ValueError("invalid feature-only input specification")
     if (not isinstance(missing_features, list) or any(not isinstance(x, str) for x in missing_features)
             or len(missing_features) != len(set(missing_features)) or not set(missing_features).issubset(features)):
@@ -47,9 +53,7 @@ def run(registry, trial_id, query_id, image_id, directory, data, candidate, base
         if (directory_path.is_symlink() or not directory_path.is_dir()
                 or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
             raise ValueError("inference subdirectory is not a normal directory")
-    buffer = BytesIO()
-    data.loc[:, keys + features].to_parquet(buffer, index=False)
-    contents = {"features.parquet": buffer.getvalue(), "candidate.txt": candidate, "baseline.txt": baseline,
+    contents = {"features.parquet": feature_parquet(data, features), "candidate.txt": candidate, "baseline.txt": baseline,
                 "worker.py": (ROOT / "orchestrator/holdout_inference_worker.py").read_bytes(),
                 "predict.py": (ROOT / "deployment/predict.py").read_bytes(),
                 "settings.json": json.dumps({"features": features, "missing_features": missing_features,

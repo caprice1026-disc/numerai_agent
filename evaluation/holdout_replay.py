@@ -4,21 +4,20 @@ from io import BytesIO
 import json
 
 import pandas as pd
+from pyarrow.parquet import ParquetFile
 
 from evaluation import scorer
+from evaluation.holdout_projection import load_targets
 from evaluation.holdout_release import require_label_release
 from evaluation.holdout_scoring import _digest
 from registry.store import _json
 
 
 def _replay_metrics(dataset, predictions, target, scorer_version):
-    data = pd.read_parquet(BytesIO(dataset))
+    targets = load_targets(ParquetFile(BytesIO(dataset)), target)
     forecast = pd.read_parquet(BytesIO(predictions))
-    if not data.columns.is_unique or not set(scorer.KEYS + [target]).issubset(data.columns):
-        raise ValueError("holdout replay is missing target or keys")
     if forecast.columns.tolist() != scorer.KEYS + ["candidate", "baseline"]:
         raise ValueError("holdout replay predictions have incorrect columns")
-    targets = data[scorer.KEYS + [target]].rename(columns={target: "target"})
     candidate = forecast[scorer.KEYS + ["candidate"]].rename(columns={"candidate": "prediction"})
     baseline = forecast[scorer.KEYS + ["baseline"]].rename(columns={"baseline": "prediction"})
     return scorer.score(targets, candidate, baseline, scorer_version)

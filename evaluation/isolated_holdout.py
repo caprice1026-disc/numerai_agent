@@ -1,16 +1,14 @@
 """特徴量専用 Docker 推論を Holdout の試作台帳へ接続する。"""
 
 import hashlib
-from io import BytesIO
 import json
 from pathlib import Path
 import re
 
-import pandas as pd
-
 from evaluation import holdout_scoring, scorer
 from evaluation.candidate import inference_spec
 from evaluation.holdout import HoldoutLedger, _hash, exposure_history_verified, policy_hash
+from evaluation.holdout_projection import load_features, load_targets, verify_predictions
 from evaluation.holdout_review import verify_review
 from evaluation.holdout_scoring import HoldoutScoring, _digest
 from orchestrator import holdout_inference
@@ -25,7 +23,7 @@ def _code_hashes():
     return {name: _digest((ROOT / name).read_bytes()) for name in (
         "orchestrator/holdout_inference.py", "orchestrator/holdout_inference_worker.py",
         "orchestrator/container_runner.py", "deployment/predict.py", "evaluation/candidate.py",
-        "evaluation/holdout.py", "evaluation/holdout_release.py", "evaluation/holdout_replay.py",
+        "evaluation/holdout.py", "evaluation/holdout_projection.py", "evaluation/holdout_release.py", "evaluation/holdout_replay.py",
         "evaluation/holdout_review.py", "evaluation/isolated_holdout.py",
         "registry/ssh_signatures.py", "registry/store.py")}
 
@@ -158,11 +156,7 @@ class IsolatedHoldoutScoring(HoldoutScoring):
             raise ValueError("holdout dataset does not match cohort")
         contents = self.candidates.read(candidate_id)
         features, runtime = inference_spec(contents, check_runtime=False)
-        data = pd.read_parquet(BytesIO(dataset_bytes))
-        keys = ["date", "numerai_ticker"]
-        target = cohort["target"]
-        if not data.columns.is_unique or not set(keys + [target]).issubset(data.columns):
-            raise ValueError("holdout dataset is missing keys or target")
+        parquet, data, keys = load_features(dataset_bytes, features["features"], cohort)
         trial_id = self.registry.get_artifact(inputs["dataset_id"])["trial_id"]
         self.connection.execute("BEGIN IMMEDIATE")
         try:
@@ -188,10 +182,15 @@ class IsolatedHoldoutScoring(HoldoutScoring):
         predictions, evidence = holdout_inference.run(self.registry, trial_id, query_id, config["image_id"], directory,
                                                        data, contents["model"], baseline, features["features"],
                                                        features["missing_features"], runtime)
+        verify_predictions(predictions, keys)
         evidence_json = _json(evidence)
         evidence_sha256 = _digest(evidence_json.encode("utf-8"))
         self.connection.execute("BEGIN IMMEDIATE")
         try:
+            if self.connection.execute("SELECT 1 FROM holdout_invalidated WHERE cohort_id = ?", (cohort_id,)).fetchone():
+                raise ValueError("cohort is invalidated by known exposure")
+            if not exposure_history_verified(self.connection, cohort_id, cohort):
+                raise ValueError("cohort exposure history is unverified")
             existing_checkpoint = self.connection.execute("SELECT evidence, sha256 FROM holdout_inference_checkpoints WHERE query_id = ?", (query_id,)).fetchone()
             if existing_checkpoint is not None and existing_checkpoint != (evidence_json, evidence_sha256):
                 raise ValueError("inference checkpoint differs from existing output")
@@ -205,9 +204,9 @@ class IsolatedHoldoutScoring(HoldoutScoring):
         except Exception:
             self.connection.execute("ROLLBACK")
             raise
-        targets = data[keys + [target]].rename(columns={target: "target"})
-        candidate = predictions[keys + ["candidate"]].rename(columns={"candidate": "prediction"})
-        baseline_predictions = predictions[keys + ["baseline"]].rename(columns={"baseline": "prediction"})
+        targets = load_targets(parquet, cohort["target"])
+        candidate = predictions[scorer.KEYS + ["candidate"]].rename(columns={"candidate": "prediction"})
+        baseline_predictions = predictions[scorer.KEYS + ["baseline"]].rename(columns={"baseline": "prediction"})
         metrics = scorer.score(targets, candidate, baseline_predictions, policy["scorer_version"])
         result = HoldoutLedger(self.registry).finish(query_id, policy, review, metrics)
         artifact_id = "holdout-predictions:" + query_id
@@ -264,16 +263,17 @@ class IsolatedHoldoutScoring(HoldoutScoring):
         contents = self.candidates.read(candidate_id)
         features, runtime = inference_spec(contents, check_runtime=False)
         _, dataset, _ = self._inputs(proof["cohort_id"])
-        data = pd.read_parquet(BytesIO(dataset))
-        buffer = BytesIO()
-        data.loc[:, ["date", "numerai_ticker"] + features["features"]].to_parquet(buffer, index=False)
+        cohort = json.loads(self.connection.execute("SELECT definition FROM holdout_cohorts WHERE cohort_id = ?",
+                                                    (proof["cohort_id"],)).fetchone()[0])
+        _, data, _ = load_features(dataset, features["features"], cohort)
+        feature_bytes = holdout_inference.feature_parquet(data, features["features"])
         settings = json.dumps({"features": features["features"], "missing_features": features["missing_features"],
                                "runtime": runtime}, sort_keys=True, separators=(",", ":")).encode()
         if (not isinstance(hashes, dict) or hashes.get("candidate.txt") != _digest(contents["model"])
                 or hashes.get("baseline.txt") != proof["inputs"]["baseline_sha256"]
                 or hashes.get("predict.py") != config["code"]["deployment/predict.py"]
                 or hashes.get("worker.py") != config["code"]["orchestrator/holdout_inference_worker.py"]
-                or hashes.get("features.parquet") != _digest(buffer.getvalue())
+                or hashes.get("features.parquet") != _digest(feature_bytes)
                 or hashes.get("settings.json") != _digest(settings)):
             raise ValueError("isolated inference input bindings are inconsistent")
         receipt = self.connection.execute("SELECT receipt_json, sha256 FROM holdout_receipts WHERE query_id = ?", (query_id,)).fetchone()

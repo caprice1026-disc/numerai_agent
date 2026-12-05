@@ -82,7 +82,8 @@ def capture(api, capture_directory, receipt_sha256, comparison_directory, output
     feature_path = source / prospective_live.ARTIFACTS["features"]
     feature_sha256 = original["sha256"]["features"]
     live = pd.read_parquet(BytesIO(_checked_bytes(feature_path, feature_sha256)))
-    if len(live) != archived["rows"] or not set(KEYS + models["features"]).issubset(live.columns):
+    feature_columns = KEYS + models["features"]
+    if len(live) != archived["rows"] or not set(feature_columns).issubset(live.columns):
         raise ValueError("the archived snapshot does not cover the paired models' inputs")
     scoring = scoring_spec()
     model_hashes = {name: _hash(models[name]) for name in ("candidate", "baseline")}
@@ -98,9 +99,10 @@ def capture(api, capture_directory, receipt_sha256, comparison_directory, output
         registry.register_trial(TRIAL, definition)
         registry.transition(TRIAL, "pair-start", "running", {})
         try:
-            predictions, inference = holdout_inference.run(registry, TRIAL, TRIAL, TRAINING_IMAGE, root / "inference",
-                                                            live, models["candidate"], models["baseline"],
-                                                            models["features"], [], RUNTIME)
+            predictions, inference = holdout_inference.run(
+                registry, TRIAL, TRIAL, TRAINING_IMAGE, root / "inference", live.loc[:, feature_columns],
+                models["candidate"], models["baseline"], models["features"], [], RUNTIME,
+            )
             coverage = _check_predictions(predictions, live, round_info)
             if prospective_live._public_round(api, archived["round"]) != round_info:
                 raise ValueError("round metadata changed during paired capture")

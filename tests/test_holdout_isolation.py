@@ -6,6 +6,7 @@ from importlib.metadata import version
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from evaluation.deployment_handoff import build_handoff
 from evaluation.holdout import HoldoutLedger, policy_hash
 from evaluation.holdout_replay import verify_metrics
 from evaluation.holdout_review import NAMESPACE, review_payload, verify_review
+from evaluation import isolated_holdout
 from evaluation.isolated_holdout import IsolatedHoldoutScoring
 from deployment import package, predict
 from deployment.handoff import NAMESPACE as HANDOFF_NAMESPACE, verify_handoff
@@ -60,32 +62,39 @@ class HoldoutIsolationTests(unittest.TestCase):
         data.insert(0, "date", ["2026-01-01"] * 80)
         data["target_jupiter_60"] = np.arange(80) / 79
         data["private_note"] = "SECRET-HOLDOUT-LABEL"
+        feature_data = data[["date", "numerai_ticker", *features]].copy()
+        feature_data.attrs["sentinel"] = "synthetic metadata stays with the caller"
         runtime = {"python": "3.13", "lightgbm": "4.5.0", "cloudpickle": "3.1.2"}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             registry = Registry(root / "registry.sqlite")
             registry.register_trial("synthetic", {"synthetic": True})
             try:
-                with self.assertRaisesRegex(ValueError, "feature-only"):
-                    run(registry, "synthetic", "invalid", image_id, root / "invalid", data,
-                        candidate.model_to_string().encode(), baseline.model_to_string().encode(),
-                        ["target_jupiter_60"], [], runtime)
+                with patch("orchestrator.holdout_inference.execute", side_effect=AssertionError("unexpected Docker execution")):
+                    with self.assertRaisesRegex(ValueError, "feature-only|feature columns"):
+                        run(registry, "synthetic", "invalid", image_id, root / "invalid", data.drop(columns="private_note"),
+                            candidate.model_to_string().encode(), baseline.model_to_string().encode(), features, [], runtime)
+                self.assertFalse((root / "invalid").exists())
+                with self.assertRaisesRegex(ValueError, "unknown attempt"):
+                    registry.get_attempt("holdout-inference:invalid")
                 unsafe = root / "unsafe"
                 (unsafe / "input").mkdir(parents=True)
                 (unsafe / "output").mkdir()
                 existing = unsafe / "output/predictions.parquet"
                 existing.write_bytes(b"preserve")
                 with self.assertRaisesRegex(ValueError, "output exists before"):
-                    run(registry, "synthetic", "unsafe", image_id, unsafe, data,
+                    run(registry, "synthetic", "unsafe", image_id, unsafe, feature_data,
                         candidate.model_to_string().encode(), baseline.model_to_string().encode(), features, [], runtime)
                 self.assertEqual(existing.read_bytes(), b"preserve")
                 with self.assertRaisesRegex(ValueError, "unknown attempt"):
                     registry.get_attempt("holdout-inference:unsafe")
-                predictions, evidence = run(registry, "synthetic", "query", image_id, root / "job", data,
+                predictions, evidence = run(registry, "synthetic", "query", image_id, root / "job", feature_data,
                                             candidate.model_to_string().encode(), baseline.model_to_string().encode(),
                                             features, [], runtime)
                 staged = pd.read_parquet(root / "job/input/features.parquet")
                 self.assertEqual(staged.columns.tolist(), ["date", "numerai_ticker"] + features)
+                self.assertNotIn("sentinel", staged.attrs)
+                self.assertEqual(feature_data.attrs["sentinel"], "synthetic metadata stays with the caller")
                 self.assertTrue(all(b"SECRET-HOLDOUT-LABEL" not in path.read_bytes()
                                     for path in (root / "job/input").iterdir()))
                 targets = data[["date", "numerai_ticker", "target_jupiter_60"]].rename(columns={"target_jupiter_60": "target"})
@@ -202,14 +211,8 @@ class HoldoutIsolationTests(unittest.TestCase):
                 self.assertIsNone(registry.connection.execute(start_sql, (query,)).fetchone())
                 self.assertFalse(inference.exists())
 
-                read_inputs = scoring._inputs
-
-                def read_after_approval(cohort_id):
-                    self.assertIsNotNone(registry.connection.execute(approval_sql, (query,)).fetchone())
-                    return read_inputs(cohort_id)
-
-                with patch.object(scoring, "_inputs", side_effect=read_after_approval):
-                    self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature), "pass")
+                self.assert_wrong_prediction_keys_stop_scoring(registry, query, policy, evidence, signature, root)
+                self.assert_targets_read_after_checkpoint(scoring, query, policy, evidence, signature, inference)
                 approved = registry.connection.execute(approval_sql, (query,)).fetchone()
                 self.assertIsNotNone(approved)
                 if early_approval is not None:
@@ -278,6 +281,76 @@ class HoldoutIsolationTests(unittest.TestCase):
                     except ValueError:
                         pass
                 registry.close()
+
+    def assert_wrong_prediction_keys_stop_scoring(self, registry, query, policy, evidence, signature, root):
+        def wrong_inference(source, attempt_id, image_id, inputs, outputs, *_args, **_kwargs):
+            attempt = source.get_attempt(attempt_id)
+            self.assertTrue(source.start_attempt(attempt_id, attempt["external_job_id"]))
+            staged = pd.read_parquet(inputs / "features.parquet")
+            predictions = staged[["date", "numerai_ticker"]].assign(candidate=np.linspace(0.1, 0.9, len(staged)),
+                                                                      baseline=np.linspace(0.9, 0.1, len(staged)))
+            predictions.iloc[0, predictions.columns.get_loc("numerai_ticker")] = "unmatched-fixture-ticker"
+            predictions.to_parquet(outputs / "predictions.parquet", index=False)
+            result = {"spec_sha256": "a" * 64, "exit_code": 0, "timed_out": False}
+            source.finish_attempt(attempt_id, "succeeded", result)
+            return result
+
+        with closing(Registry(root / "wrong-predictions.sqlite")) as branch:
+            registry.connection.backup(branch.connection)
+            scoring = IsolatedHoldoutScoring(branch)
+            with (patch("orchestrator.holdout_inference.execute", side_effect=wrong_inference) as execution,
+                  patch.object(isolated_holdout, "load_targets", side_effect=AssertionError("labels decoded for wrong keys"))):
+                with self.assertRaisesRegex(ValueError, "coverage|key"):
+                    scoring.score_and_finish_isolated(query, policy, evidence, root / "wrong-predictions", signature=signature)
+            execution.assert_called_once()
+            self.assertIsNone(branch.connection.execute(
+                "SELECT 1 FROM holdout_inference_checkpoints WHERE query_id=?", (query,)).fetchone())
+            self.assertIsNone(branch.connection.execute(
+                "SELECT 1 FROM holdout_receipts WHERE query_id=?", (query,)).fetchone())
+
+    def assert_targets_read_after_checkpoint(self, scoring, query, policy, evidence, signature, inference):
+        read_inputs = scoring._inputs
+        load_features = isolated_holdout.load_features
+        load_targets = isolated_holdout.load_targets
+        verify_predictions = isolated_holdout.verify_predictions
+        expected = ["date", "numerai_ticker", "feature_a", "feature_b"]
+        validated = False
+
+        def read_after_approval(*args, **kwargs):
+            self.assertIsNotNone(scoring.connection.execute(
+                "SELECT 1 FROM holdout_score_approvals WHERE query_id=?", (query,)).fetchone())
+            return read_inputs(*args, **kwargs)
+
+        def read_features_only(*args, **kwargs):
+            parquet, features, keys = load_features(*args, **kwargs)
+            self.assertEqual(features.columns.tolist(), expected)
+            return parquet, features, keys
+
+        def verify_before_targets(*args, **kwargs):
+            nonlocal validated
+            result = verify_predictions(*args, **kwargs)
+            validated = True
+            return result
+
+        def read_targets_after_commit(*args, **kwargs):
+            self.assertTrue(validated)
+            database = (inference.parent / "registry.sqlite").resolve(strict=True).as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(database, uri=True)) as connection:
+                checkpoint = connection.execute(
+                    "SELECT 1 FROM holdout_inference_checkpoints WHERE query_id=?", (query,)).fetchone()
+            self.assertIsNotNone(checkpoint)
+            return load_targets(*args, **kwargs)
+
+        with (patch.object(scoring, "_inputs", side_effect=read_after_approval),
+              patch.object(isolated_holdout, "load_features", side_effect=read_features_only) as feature_reader,
+              patch.object(isolated_holdout.holdout_inference, "run", wraps=run) as runner,
+              patch.object(isolated_holdout, "verify_predictions", side_effect=verify_before_targets),
+              patch.object(isolated_holdout, "load_targets", side_effect=read_targets_after_commit) as target_reader):
+            self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature), "pass")
+        feature_reader.assert_called_once()
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args.args[5].columns.tolist(), expected)
+        target_reader.assert_called_once()
 
     def bind_fixture_package(self, registry, candidate_id, probe):
         probe.mkdir()

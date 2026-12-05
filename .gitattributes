@@ -16,6 +16,7 @@ orchestrator/prospective_pair_score.py text eol=lf
 deployment/predict.py text eol=lf
 evaluation/candidate.py text eol=lf
 evaluation/holdout.py text eol=lf
+evaluation/holdout_projection.py text eol=lf
 evaluation/holdout_release.py text eol=lf
 evaluation/holdout_replay.py text eol=lf
 evaluation/holdout_review.py text eol=lf
