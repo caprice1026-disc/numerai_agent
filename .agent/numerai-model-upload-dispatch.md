@@ -78,3 +78,5 @@ Classic のホスト実行では学習済みモデルの pickle を登録し、�
 送信ライブラリは、既存の署名付き準備証明、運用側が固定した送信先、パッケージと設定、評価側で現在の送信権を確かめるオブジェクト、および通信の実装を受け取る。台帳にはアップロードIDを保存する。NumerAPI 3.1.1 の `computePickleUploadAuth` と `createComputePickleUpload` を通信契約の出発点とし、ファイル転送と登録の結果を別々に検証する。[NumerAPI 3.1.1 の実装](https://numerapi.readthedocs.io/en/stable/_modules/numerapi/base_api.html)・[Numerai Model Uploads](https://docs.numer.ai/numerai-tournament/submissions/model-uploads)
 
 2026-12-05 の更新では、公開ラウンドの読み取り、模擬通信、保護台帳を使った送信権取得の検証結果を記録した。
+
+提出側と評価側を Linux で分ける場合、提出側は保護台帳の代わりに Unix ソケットの専用クライアントを使う。評価側は登録済みの要求について送信権の取得と結果の記録だけを受け付ける。[評価側と提出側の接続手順](numerai-upload-authority.md)

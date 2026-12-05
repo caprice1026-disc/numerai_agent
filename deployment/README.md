@@ -33,4 +33,10 @@ python -m deployment.handoff handoff.json handoff.json.sig evaluator.pub candida
 
 ここで扱うのは Classic のホスト推論に使うモデルの登録で、自前推論による CSV 提出は別経路である。送信ライブラリは、PUT の失敗や登録応答の途絶後に再送が始まらないことを含め、模擬通信で検証した。実運用には、保護台帳へ照会して送信権を取得できる構成、提出側の限定認証、送信先と割当の運用確認が必要になる。[Numerai Model Uploads](https://docs.numer.ai/numerai-tournament/submissions/model-uploads)
 
+## 評価側からの送信権の取得
+
+Linux では、`python -m evaluation.upload_authority` を評価側で起動し、提出側の `UploadAuthorityClient` を `send_model_upload` に渡す。接続先の評価側UIDと提出側UIDをそれぞれ固定し、専用の Unix ソケットで相互に照合する。提出側に渡すのは署名付き準備証明、パッケージ、接続に必要な設定である。評価側は保護台帳とレビュー資料を管理し、固定した１件の要求に対する送信権取得、アップロードID記録、結果不明の記録を扱う。[送信権を照合する手順](../.agent/numerai-upload-authority.md)
+
+合成台帳を使った別々の非 root コンテナで、送信権の取得とアップロードIDの記録を確認した。提出側は評価台帳や保護資料を開けず、評価側の再起動後も同じ要求では再送しなかった。実運用の権限配置と限定認証、実アップロードは未検証である。[隔離試験の結果](../.agent/numerai-upload-authority.md#outcomes--retrospective)
+
 [設計文書](../docs/numerai-integration.md)を参照。
