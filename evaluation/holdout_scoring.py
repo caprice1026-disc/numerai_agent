@@ -14,6 +14,7 @@ from deployment.predict import make_predict
 from evaluation import scorer
 from evaluation.candidate import CandidateFiles, inference_spec
 from evaluation.holdout import HoldoutLedger, exposure_history_verified
+from evaluation.holdout_release import normalize_label_release, require_label_release
 from registry.store import _json, _now
 
 
@@ -55,18 +56,22 @@ class HoldoutScoring:
             raise ValueError("holdout artifact hash mismatch")
         return item["sha256"], content
 
-    def configure(self, cohort_id, dataset_artifact_id, baseline_artifact_id):
+    def configure(self, cohort_id, dataset_artifact_id, baseline_artifact_id, *, label_release):
         """最初の照会予約より前にデータと基準モデルを固定する。"""
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             row = self.connection.execute("SELECT definition FROM holdout_cohorts WHERE cohort_id = ?", (cohort_id,)).fetchone()
             if row is None:
                 raise ValueError("unknown cohort")
-            dataset_hash, _ = self._artifact(dataset_artifact_id, "holdout_dataset", "protected")
-            baseline_hash, _ = self._artifact(baseline_artifact_id, "baseline_model", "research")
-            if dataset_hash != json.loads(row[0])["dataset_sha256"]:
+            cohort = json.loads(row[0])
+            release = normalize_label_release(cohort, label_release)
+            dataset = self.registry.get_artifact(dataset_artifact_id)
+            if dataset["kind"] != "holdout_dataset" or dataset["visibility"] != "protected":
+                raise ValueError("holdout artifact has an invalid kind or visibility")
+            if dataset["sha256"] != cohort["dataset_sha256"]:
                 raise ValueError("holdout dataset does not match cohort")
-            definition = {"dataset_id": dataset_artifact_id, "dataset_sha256": dataset_hash,
+            baseline_hash, _ = self._artifact(baseline_artifact_id, "baseline_model", "research")
+            definition = {"dataset_id": dataset_artifact_id, "dataset_sha256": dataset["sha256"], "label_release": release,
                           "baseline_id": baseline_artifact_id, "baseline_sha256": baseline_hash,
                           "scorer_sha256": _digest(Path(scorer.__file__).read_bytes()),
                           "runner_sha256": _digest(Path(__file__).read_bytes()), "runtime": _runtime()}
@@ -98,11 +103,13 @@ class HoldoutScoring:
                 raise ValueError("unknown cohort")
             if row[1] is not None:
                 raise ValueError("cohort is invalidated by known exposure")
-            if not exposure_history_verified(self.connection, cohort_id, json.loads(row[0])):
+            cohort = json.loads(row[0])
+            if not exposure_history_verified(self.connection, cohort_id, cohort):
                 raise ValueError("cohort exposure history is unverified")
             if row[2] is None:
                 raise ValueError("holdout scoring inputs are not fixed")
             inputs = json.loads(row[2])
+            require_label_release(cohort, inputs.get("label_release") if isinstance(inputs, dict) else None)
         finally:
             if owns_snapshot:
                 self.connection.execute("ROLLBACK")

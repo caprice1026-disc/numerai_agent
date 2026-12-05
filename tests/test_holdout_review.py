@@ -43,8 +43,9 @@ class HoldoutReviewTests(unittest.TestCase):
                        "label_end": "2021-03-31", "target": "target_jupiter_60", "dataset_sha256": "b" * 64,
                        "coverage_sha256": "c" * 64, "policy_sha256": "d" * 64,
                        "exposure_history_sha256": self.ledger.exposure_history_hash(), "max_queries": 1}
+        self.label_release = {"available_at": "2100-04-01T00:00:00+00:00", "evidence_sha256": "a" * 64}
         self.scoring = {"dataset_sha256": self.cohort["dataset_sha256"], "baseline_sha256": "f" * 64,
-                        "scorer_sha256": "1" * 64}
+                        "scorer_sha256": "1" * 64, "label_release": self.label_release}
         self.isolation = {"image_id": "sha256:" + "2" * 64, "code": {"worker.py": "3" * 64},
                           "review_public_key": self.public_key}
         self.evidence = {name: str(index) * 64 for index, name in enumerate(sorted(EVIDENCE_FIELDS), start=1)}
@@ -64,6 +65,7 @@ class HoldoutReviewTests(unittest.TestCase):
         self.assertEqual(message["query_id"], self.query_id)
         self.assertEqual(message["candidate_id"], self.candidate_id)
         self.assertEqual(message["evidence"], self.evidence)
+        self.assertEqual(message["scoring_sha256"], hashlib.sha256(_json(self.scoring).encode("utf-8")).hexdigest())
         self.assertEqual(message["isolation_sha256"], hashlib.sha256(_json(self.isolation).encode("utf-8")).hexdigest())
         signature = self._sign()
         review = verify_review(self.connection, self.query_id, self.evidence, None, signature)
@@ -111,6 +113,10 @@ class HoldoutReviewTests(unittest.TestCase):
                 ("holdout_cohorts", dict(self.cohort, coverage_sha256="0" * 64)),
                 ("holdout_scoring_inputs", dict(self.scoring, baseline_sha256="0" * 64)),
                 ("holdout_scoring_inputs", dict(self.scoring, scorer_sha256="0" * 64)),
+                ("holdout_scoring_inputs",
+                 dict(self.scoring, label_release=dict(self.label_release, evidence_sha256="0" * 64))),
+                ("holdout_scoring_inputs",
+                 dict(self.scoring, label_release=dict(self.label_release, available_at="2100-04-02T00:00:00+00:00"))),
                 ("holdout_isolation_config", dict(self.isolation, image_id="sha256:" + "0" * 64))):
             self.connection.execute("BEGIN")
             try:
@@ -121,6 +127,14 @@ class HoldoutReviewTests(unittest.TestCase):
                 self.assertTrue(self.connection.in_transaction)
             finally:
                 self.connection.rollback()
+
+    def test_review_requires_canonical_label_release_evidence(self):
+        for release in (None, dict(self.label_release, available_at="2100-04-01T00:00:00Z")):
+            scoring = dict(self.scoring, label_release=release)
+            self.connection.execute("UPDATE holdout_scoring_inputs SET definition = ? WHERE cohort_id = 'cohort'",
+                                    (_json(scoring),))
+            with self.subTest(release=release), self.assertRaisesRegex(ValueError, "holdout label release evidence"):
+                review_payload(self.connection, self.query_id, self.evidence)
 
     def test_late_exposure_invalidates_existing_review(self):
         signature = self._sign()

@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 
 from evaluation.holdout import _hash, exposure_history_verified
+from evaluation.holdout_release import normalize_label_release
 from registry import ssh_signatures
 from registry.store import _identifier, _json
 
@@ -55,6 +56,9 @@ def _review_material(connection, query_id, evidence):
     if (not isinstance(scoring, dict) or not isinstance(isolation, dict) or not _hash(scoring.get("baseline_sha256"))
             or scoring.get("dataset_sha256") != cohort.get("dataset_sha256")):
         raise ValueError("independent review requires valid frozen holdout inputs")
+    release = scoring.get("label_release")
+    if normalize_label_release(cohort, release) != release:
+        raise ValueError("independent review requires canonical holdout label release evidence")
     registered_key = isolation.get("review_public_key")
     if registered_key is None:
         raise ValueError("independent review requires a registered reviewer public key")

@@ -25,7 +25,8 @@ def _code_hashes():
     return {name: _digest((ROOT / name).read_bytes()) for name in (
         "orchestrator/holdout_inference.py", "orchestrator/holdout_inference_worker.py",
         "orchestrator/container_runner.py", "deployment/predict.py", "evaluation/candidate.py",
-        "evaluation/holdout.py", "evaluation/holdout_review.py", "evaluation/isolated_holdout.py",
+        "evaluation/holdout.py", "evaluation/holdout_release.py", "evaluation/holdout_replay.py",
+        "evaluation/holdout_review.py", "evaluation/isolated_holdout.py",
         "registry/ssh_signatures.py", "registry/store.py")}
 
 

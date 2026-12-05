@@ -86,7 +86,7 @@ Classic v6.0「Unity」は2026-10-16公開として案内されている。デ�
 
 現在の`target`は`target_jupiter_60`のaliasである。明示的な列名を保存するのは、将来aliasの指す対象が変わっても同じ実験を再現するためである。学習targetの選択は、ライブroundが採用する採点targetや報酬設定を変更しない。[Classic Data](https://docs.numer.ai/numerai-tournament/data)
 
-現行資料では、リターン期間が終わっていない最近の日付のtargetはnullとされる。使用するtarget列のnullを除外する。`0.5`は正当なtarget値なので、「0.5なら未成熟」と決めない。[Signals Data](https://docs.numer.ai/numerai-signals/data)
+Numerai の v6 資料では、リターンが確定する前に配布された検証行の target は null になる。採点対象を固定する前に、選択した target の公開状況を確認する。固定済みの Holdout で対象銘柄のラベルが欠ける場合は採点を拒否する。`0.5` は正当な target 値として扱う。[Classic Data](https://docs.numer.ai/numerai-tournament/data#targets)
 
 学習用の利用可否と、採点用の利用可否は区別する。
 
@@ -96,6 +96,8 @@ Classic v6.0「Unity」は2026-10-16公開として案内されている。デ�
 | 過去の時点にそのlabelで学習できたか | そのfoldの学習時刻までにlabelが利用可能になっていた |
 
 後者を判断するための`label_available_at`などは、公式Parquetに必ず存在する列と主張しない。必要な意味をData Adapterが管理する。60D2Lのリターンlagとデータ遅延の区別は[公式定義](https://docs.numer.ai/numerai-tournament/scoring/definitions)を基に、実装前に日付規則を確認する。
+
+Holdout の採点設定には、対象全体のラベルが利用可能になった時刻と、その根拠資料のハッシュを `label_release` として登録する。採点と再照合は、その時刻に達してから固定の保護データを読む。[Holdout の実装計画](../.agent/phase-6-holdout.md#ラベルを使える時刻の固定)
 
 日付内のtargetが一定で相関を定義できない場合は、採点不能として記録する。候補の成績を上げるための任意除外にせず、対象日付の確定時に適用するルールを決める。現在のv6が全0.5の未成熟placeholderを使うという仕様は、この調査では確認していない。
 

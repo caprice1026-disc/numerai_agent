@@ -1,4 +1,5 @@
 from contextlib import closing
+from datetime import datetime, timezone
 import os
 import hashlib
 from importlib.metadata import version
@@ -151,7 +152,8 @@ class HoldoutIsolationTests(unittest.TestCase):
                           "exposure_history_sha256": holdout.exposure_history_hash(), "max_queries": 1}
                 holdout.register_cohort("cohort", cohort)
                 scoring = IsolatedHoldoutScoring(registry)
-                scoring.configure("cohort", "dataset", "baseline")
+                scoring.configure("cohort", "dataset", "baseline",
+                                  label_release={"available_at": "2026-04-02T00:00:00+00:00", "evidence_sha256": "f" * 64})
                 key, other_key = root / "test-holdout-reviewer", root / "other-reviewer"
                 public_key, other_public_key = make_signing_key(key), make_signing_key(other_key)
                 scoring.configure_isolation("cohort", image_id, review_public_key=public_key)
@@ -186,9 +188,18 @@ class HoldoutIsolationTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "policy does not match"):
                         scoring.score_and_finish_isolated(query, dict(policy, min_dates=2), evidence, inference, signature=signature)
                 approval_sql = "SELECT * FROM holdout_score_approvals WHERE query_id = ?"
+                start_sql = "SELECT 1 FROM holdout_inference_starts WHERE query_id = ?"
                 self.assertIsNone(registry.connection.execute(approval_sql, (query,)).fetchone())
-                self.assertIsNone(registry.connection.execute("SELECT 1 FROM holdout_inference_starts WHERE query_id = ?",
-                                                              (query,)).fetchone())
+                self.assertIsNone(registry.connection.execute(start_sql, (query,)).fetchone())
+                self.assertFalse(inference.exists())
+
+                before_release = datetime(2026, 4, 1, tzinfo=timezone.utc)
+                with (patch("evaluation.holdout_release._utc_now", return_value=before_release),
+                      patch.object(scoring, "_artifact", side_effect=AssertionError("artifact read before label release"))):
+                    with self.assertRaisesRegex(ValueError, "labels are not available"):
+                        scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature)
+                early_approval = registry.connection.execute(approval_sql, (query,)).fetchone()
+                self.assertIsNone(registry.connection.execute(start_sql, (query,)).fetchone())
                 self.assertFalse(inference.exists())
 
                 read_inputs = scoring._inputs
@@ -201,6 +212,8 @@ class HoldoutIsolationTests(unittest.TestCase):
                     self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature), "pass")
                 approved = registry.connection.execute(approval_sql, (query,)).fetchone()
                 self.assertIsNotNone(approved)
+                if early_approval is not None:
+                    self.assertEqual(approved, early_approval)
                 self.assertEqual(holdout.get_protected_receipt(query)["review"], review)
                 scoring.verify(query, candidate_id)
                 with patch.object(scoring, "_inputs", side_effect=AssertionError("unexpected protected input read")):
@@ -216,6 +229,11 @@ class HoldoutIsolationTests(unittest.TestCase):
                         registry.connection.execute("RELEASE missing_approval")
                 database = root / "registry.sqlite"
                 before_replay = database.read_bytes()
+                with (patch("evaluation.holdout_release._utc_now", return_value=before_release),
+                      patch.object(scoring, "_artifact", side_effect=AssertionError("artifact replay before label release"))):
+                    with self.assertRaisesRegex(ValueError, "labels are not available"):
+                        verify_metrics(scoring, query)
+                self.assertEqual(database.read_bytes(), before_replay)
                 verify_metrics(scoring, query)
                 self.assertEqual(database.read_bytes(), before_replay)
                 self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature), "pass")

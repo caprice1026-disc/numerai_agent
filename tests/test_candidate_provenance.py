@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import hashlib
 from importlib.metadata import version
 import json
@@ -20,6 +21,9 @@ from evaluation.holdout import HoldoutLedger, policy_hash
 from evaluation.holdout_scoring import HoldoutScoring
 from models.baseline import train_predict
 from registry.store import Registry
+
+
+LABEL_RELEASE = {"available_at": "2021-04-01T00:00:00+00:00", "evidence_sha256": "f" * 64}
 
 
 class SyntheticVerifiedDeploymentLedger(VerifiedDeploymentLedger):
@@ -80,7 +84,7 @@ class CandidateProvenanceTests(unittest.TestCase):
             artifacts[name] = artifact_id
         return artifacts
 
-    def pass_holdout(self):
+    def register_holdout_inputs(self):
         dataset = self.root / "holdout.parquet"
         self.train.to_parquet(dataset, index=False)
         self.registry.register_artifact("dataset", "trial", "holdout_dataset", dataset, "protected")
@@ -96,8 +100,12 @@ class CandidateProvenanceTests(unittest.TestCase):
                   "coverage_sha256": key_hash, "policy_sha256": policy_hash(policy),
                   "exposure_history_sha256": self.holdout.exposure_history_hash(), "max_queries": 1}
         self.holdout.register_cohort("cohort", cohort)
+        return policy, dataset, baseline_path
+
+    def pass_holdout(self):
+        policy, _, _ = self.register_holdout_inputs()
         scoring = HoldoutScoring(self.registry)
-        scoring.configure("cohort", "dataset", "baseline")
+        scoring.configure("cohort", "dataset", "baseline", label_release=LABEL_RELEASE)
         query = self.holdout.reserve("cohort", self.candidate)
         self.holdout.claim(query, "job")
         review = {"candidate_id": self.candidate, "approved": True, "receipt_sha256": "f" * 64}
@@ -161,7 +169,35 @@ class CandidateProvenanceTests(unittest.TestCase):
                                                                      result["package_sha256"], {"runtime": "test"})
         self.registry.connection.execute("DELETE FROM holdout_scoring_inputs WHERE cohort_id = ?", ("cohort",))
         with self.assertRaisesRegex(ValueError, "before any query"):
-            HoldoutScoring(self.registry).configure("cohort", "dataset", "baseline")
+            HoldoutScoring(self.registry).configure("cohort", "dataset", "baseline", label_release=LABEL_RELEASE)
+
+    def test_label_release_keeps_the_protected_dataset_unopened_until_the_bound_time(self):
+        _, dataset, baseline = self.register_holdout_inputs()
+        available = datetime(2030, 4, 1, tzinfo=timezone.utc)
+        release = dict(LABEL_RELEASE, available_at=available.isoformat())
+        scoring = HoldoutScoring(self.registry)
+        real_open = Path.open
+        blocked_paths = {dataset}
+
+        def refuse_artifact_open(path, *args, **kwargs):
+            if path in blocked_paths:
+                raise AssertionError("holdout input opened before label release")
+            return real_open(path, *args, **kwargs)
+
+        with (patch("evaluation.holdout_release._utc_now", return_value=available - timedelta(microseconds=1)),
+              patch.object(Path, "open", refuse_artifact_open)):
+            with patch.object(scoring, "_artifact", wraps=scoring._artifact) as artifacts:
+                scoring.configure("cohort", "dataset", "baseline", label_release=release)
+                self.assertNotIn("dataset", [call.args[0] for call in artifacts.call_args_list])
+            blocked_paths.add(baseline)
+            with patch.object(scoring, "_artifact", side_effect=AssertionError("holdout artifact read before release")):
+                with self.assertRaisesRegex(ValueError, "release|available"):
+                    scoring._inputs("cohort")
+        with patch("evaluation.holdout_release._utc_now", return_value=available):
+            inputs, dataset_bytes, baseline_bytes = scoring._inputs("cohort")
+        self.assertEqual(inputs["label_release"], release)
+        self.assertEqual(dataset_bytes, dataset.read_bytes())
+        self.assertEqual(baseline_bytes, baseline.read_bytes())
 
     def test_unverified_exposure_history_blocks_scoring_and_verification_before_reading_inputs(self):
         query = self.pass_holdout()

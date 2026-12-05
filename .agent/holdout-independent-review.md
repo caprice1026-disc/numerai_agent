@@ -36,7 +36,7 @@
 
 ## Concrete Steps
 
-評価側で候補、cohort、基準モデルとscorerを登録する。信頼する独立評価者の鍵を `configure_isolation(cohort_id, image_id, review_public_key=public_key)` で固定してからHoldoutを予約する。採点の前に、独立評価者が時点整合性、Holdoutの独立性、候補の再現性の資料を確認する。それぞれの資料のSHA-256を `point_in_time_sha256`、`holdout_independence_sha256`、`candidate_reproducibility_sha256` に記載したJSONを作る。
+評価側で候補、cohort、基準モデルとscorerを登録する。採点設定の `label_release` に対象データの公開時刻 `available_at` と根拠資料の `evidence_sha256` を含める。信頼する独立評価者の鍵を `configure_isolation(cohort_id, image_id, review_public_key=public_key)` で固定してからHoldoutを予約する。採点の前に、独立評価者が時点整合性、Holdoutの独立性、候補の再現性の資料を確認する。それぞれの資料のSHA-256を `point_in_time_sha256`、`holdout_independence_sha256`、`candidate_reproducibility_sha256` に記載したJSONを作る。
 
     .\.venv\Scripts\python.exe -X utf8 -B -m evaluation.holdout_review <台帳> <照会ID> <証拠JSON> prepare <payload.json>
     ssh-keygen -Y sign -f <評価者の署名鍵> -n numerai-agent-holdout-review-v1 <payload.json>
