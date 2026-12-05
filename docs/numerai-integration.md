@@ -96,7 +96,7 @@ Authorization = "NUMERAI_MCP_AUTH"
 
 `NUMERAI_MCP_AUTH`には`Token PUBLIC_ID$SECRET_KEY`形式の値を設定する。コードや設定ファイルへ実際のsecretを埋め込まず、実行環境から供給する。シェルで文字列を扱う場合には`$`の展開に注意する。
 
-公式インストーラのURLは[install-mcp.sh](https://numer.ai/install-mcp.sh)。今回の文書作成ではダウンロード実行・インストール・認証設定を行っていない。導入方法と、研究セッション・Deploymentなどの実行主体ごとの接続設定は[Codex実行基盤](codex-runtime.md)と整合させる。
+公式インストーラのURLは[install-mcp.sh](https://numer.ai/install-mcp.sh)。文書作成後に利用者の環境で認証設定が進められた。導入方法と、研究セッション・Deploymentなどの実行主体ごとの接続設定は[Codex実行基盤](codex-runtime.md)と整合させる。
 
 ### 文書上で確認できたMCPツール
 

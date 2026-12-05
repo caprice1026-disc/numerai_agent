@@ -2,7 +2,7 @@
 
 Numerai向けの自己改善ML研究エージェント。Pythonが実験・予算・評価・昇格を管理し、Codexが仮説の提案、実装、結果の分析を担う。
 
-**現在は設計文書、キャンペーン設定検証、SDKのtoy疎通試験、合成データで検証した固定scorerとLightGBM baselineを整備した段階。実データでの自動研究、保護評価サービス、提出処理は未完成。** 設定例は未確定値を含み、そのまま研究を開始できない。
+**現在は設計文書、設定検証、合成データでの研究ループと、実データを使う限定的な学習・推論・採点試験を整備した段階。実データでの自動研究、保護評価サービス、提出処理は未完成。** 設定例は未確定値を含み、そのまま研究を開始できない。
 
 ## 採用した方針
 
@@ -62,6 +62,8 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 その実データ学習済みbaselineは７部品を照合した候補として固定し、同じ依存版のDocker環境でパッケージ化して旧live入力の予測を再現した。候補の固定と再現手順は [.agent/real-candidate-freeze.md](.agent/real-candidate-freeze.md) を参照。これは正式なHoldout評価や将来成績の証明ではない。
 
 固定候補の非保護メタ情報を新規の独立sessionでレビューし、時点整合性・Holdoutの独立性・性能証拠が不足すると判定した。資料と検証範囲は [.agent/real-candidate-review.md](.agent/real-candidate-review.md) を参照。提出ゲートは閉じたままである。
+
+既露出の過去データを訓練・検証期間に分け、固定baselineと公式CORR scorerの接続、２回の再現性も試した。これは未露出Holdoutや時点整合性を証明するバックテストではない。手順と結果は [.agent/real-research-baseline.md](.agent/real-research-baseline.md) を参照。
 
 段階8では、合成課題を使って２つの研究手順を独立したCodex sessionで予備比較した。使用量の完全性と未使用の独立suiteは未検証のため、結果を自動採用しない。詳細は [.agent/meta-shadow-probe.md](.agent/meta-shadow-probe.md) を参照。
 
