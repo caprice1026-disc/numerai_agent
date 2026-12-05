@@ -10,7 +10,7 @@
 
 ## 提出準備の引き渡し
 
-評価環境で、準備済みの要求を再検証して証明を作る。提出準備時に使った独立レビューの公開鍵、証拠資料のハッシュを含む JSON、署名を指定する。発行を担当する評価者は、予定していたモデルとラウンドを確認してから自身の鍵で証明に署名する。
+評価台帳に記録された成果物のパスと Docker イメージを参照できる評価ホストで、準備済みの要求を再検証して証明を作る。提出準備時に使った独立レビューの公開鍵、証拠資料のハッシュを含む JSON、署名を指定する。台帳はレビューの署名対象のハッシュを保持する。公開鍵は発行担当者が信頼済みの設定から取得する。発行担当者は予定していたモデルとラウンドを確認してから、自身の鍵で証明に署名する。
 
 ```powershell
 python -m evaluation.deployment_handoff protected.sqlite request-id reviewer.pub review-evidence.json review.sig handoff.json
@@ -24,5 +24,7 @@ python -m deployment.handoff handoff.json handoff.json.sig evaluator.pub candida
 ```
 
 証明には提出先、候補と照会の識別子、設定・採点資料・パッケージのハッシュが入る。提出担当者は台帳やラベルを持たずに検証できる。発行後の露出やラウンドの受付状態は別途確認する。送信開始時は評価台帳の `claim_send` で採点、承認、露出、パッケージを再検証する。
+
+受取環境の Linux コンテナで検証を試す手順は、[署名付き引き渡しの実行記録](../.agent/deployment-signed-handoff.md#concrete-steps) を参照。
 
 [設計文書](../docs/numerai-integration.md)を参照。
