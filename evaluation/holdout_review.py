@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from evaluation.holdout import _hash
+from evaluation.holdout import _hash, exposure_history_verified
 from registry import ssh_signatures
 from registry.store import _identifier, _json
 
@@ -27,20 +27,29 @@ def review_payload(connection, query_id, evidence):
     if (not isinstance(evidence, dict) or set(evidence) != EVIDENCE_FIELDS
             or not all(_hash(value) for value in evidence.values())):
         raise ValueError("independent review requires the three evidence digests")
-    row = connection.execute(
-        "SELECT q.candidate_id, q.cohort_id, c.definition, i.exposure_id, s.definition, d.definition FROM holdout_queries q "
-        "JOIN holdout_cohorts c ON c.cohort_id = q.cohort_id "
-        "LEFT JOIN holdout_invalidated i ON i.cohort_id = q.cohort_id "
-        "LEFT JOIN holdout_scoring_inputs s ON s.cohort_id = q.cohort_id "
-        "LEFT JOIN holdout_isolation_config d ON d.cohort_id = q.cohort_id WHERE q.query_id = ?", (query_id,)
-    ).fetchone()
-    if row is None or row[3] is not None:
-        raise ValueError("independent review requires a registered and unexposed holdout query")
-    candidate_id, cohort_id, definition, _, scoring_definition, isolation_definition = row
-    cohort = json.loads(definition)
-    if (not isinstance(cohort, dict) or not _hash(candidate_id) or not _hash(cohort.get("policy_sha256"))
-            or not _hash(cohort.get("dataset_sha256"))):
-        raise ValueError("independent review requires a frozen candidate and holdout policy")
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
+        connection.execute("BEGIN")
+    try:
+        row = connection.execute(
+            "SELECT q.candidate_id, q.cohort_id, c.definition, i.exposure_id, s.definition, d.definition FROM holdout_queries q "
+            "JOIN holdout_cohorts c ON c.cohort_id = q.cohort_id "
+            "LEFT JOIN holdout_invalidated i ON i.cohort_id = q.cohort_id "
+            "LEFT JOIN holdout_scoring_inputs s ON s.cohort_id = q.cohort_id "
+            "LEFT JOIN holdout_isolation_config d ON d.cohort_id = q.cohort_id WHERE q.query_id = ?", (query_id,)
+        ).fetchone()
+        if row is None or row[3] is not None:
+            raise ValueError("independent review requires a registered and unexposed holdout query")
+        candidate_id, cohort_id, definition, _, scoring_definition, isolation_definition = row
+        cohort = json.loads(definition)
+        if (not isinstance(cohort, dict) or not _hash(candidate_id) or not _hash(cohort.get("policy_sha256"))
+                or not _hash(cohort.get("dataset_sha256"))):
+            raise ValueError("independent review requires a frozen candidate and holdout policy")
+        if not exposure_history_verified(connection, cohort_id, cohort):
+            raise ValueError("cohort exposure history is unverified")
+    finally:
+        if owns_snapshot:
+            connection.execute("ROLLBACK")
     if scoring_definition is None or isolation_definition is None:
         raise ValueError("independent review requires frozen holdout scoring and isolation settings")
     scoring, isolation = json.loads(scoring_definition), json.loads(isolation_definition)

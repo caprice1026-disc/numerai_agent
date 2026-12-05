@@ -16,6 +16,9 @@ from registry.store import Registry, _identifier, _now
 
 MODULES = ("deployment/__init__.py", "deployment/package.py", "deployment/predict.py", "evaluation/__init__.py",
            "evaluation/candidate.py", "evaluation/holdout.py", "registry/__init__.py", "registry/store.py")
+# 凍結済み package job が使った 6b31588 の holdout.py。COMPONENTS と候補 ID の計算は現行と同じ。
+# この入力だけを受け付け、実ファイルのハッシュは既存の job 指紋で照合する。
+_FROZEN_HOLDOUT_SHA256 = "11a9c9fbf9779ee2aebac04737aecf4304cc57273f927010f12ce1014cb6406c"
 
 
 def _hash(content):
@@ -50,9 +53,13 @@ def inspect_probe(candidate_id, contents, probe_directory):
         relative = path.relative_to(inputs).as_posix()
         if path.is_dir():
             _directory(path)
-        elif not _regular(path) or relative not in expected or path.read_bytes() != expected[relative]:
+        elif not _regular(path) or relative not in expected:
             raise ValueError("package probe input differs from candidate or trusted code")
         else:
+            content = path.read_bytes()
+            if content != expected[relative] and not (
+                    relative == "evaluation/holdout.py" and _hash(content) == _FROZEN_HOLDOUT_SHA256):
+                raise ValueError("package probe input differs from candidate or trusted code")
             found.add(relative)
     if found != set(expected):
         raise ValueError("package probe input is incomplete")

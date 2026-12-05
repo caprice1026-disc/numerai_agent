@@ -90,6 +90,24 @@ class ProbeBindingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "not the expected completed run"):
                     inspect_probe(candidate, contents, root)
                 execute.assert_not_called()
+            legacy = b"exact frozen holdout fixture"
+            holdout = root / "package-input/evaluation/holdout.py"
+            worker = root / "package-input/worker.py"
+            with (
+                patch("deployment.probe_binding._FROZEN_HOLDOUT_SHA256", hashlib.sha256(legacy).hexdigest()),
+                patch("deployment.probe_binding.execute") as execute,
+            ):
+                holdout.write_bytes(legacy + b"\n")
+                with self.assertRaisesRegex(ValueError, "input differs"):
+                    inspect_probe(candidate, contents, root)
+                holdout.write_bytes(legacy)
+                worker.write_bytes(legacy)
+                with self.assertRaisesRegex(ValueError, "input differs"):
+                    inspect_probe(candidate, contents, root)
+                worker.write_bytes(files["worker.py"])
+                with self.assertRaisesRegex(ValueError, "not the expected completed run"):
+                    inspect_probe(candidate, contents, root)
+                execute.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get("NUMERAI_TEST_REAL") == "1", "local real-data artifacts and Docker are opt-in")

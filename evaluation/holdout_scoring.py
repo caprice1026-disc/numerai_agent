@@ -13,7 +13,7 @@ import pandas as pd
 from deployment.predict import make_predict
 from evaluation import scorer
 from evaluation.candidate import CandidateFiles, inference_spec
-from evaluation.holdout import HoldoutLedger
+from evaluation.holdout import HoldoutLedger, exposure_history_verified
 from registry.store import _json, _now
 
 
@@ -85,18 +85,35 @@ class HoldoutScoring:
             raise
 
     def _inputs(self, cohort_id):
-        row = self.connection.execute("SELECT definition FROM holdout_scoring_inputs WHERE cohort_id = ?", (cohort_id,)).fetchone()
-        if row is None:
-            raise ValueError("holdout scoring inputs are not fixed")
-        inputs = json.loads(row[0])
-        dataset_hash, dataset = self._artifact(inputs["dataset_id"], "holdout_dataset", "protected")
-        baseline_hash, baseline = self._artifact(inputs["baseline_id"], "baseline_model", "research")
-        if (dataset_hash, baseline_hash) != (inputs["dataset_sha256"], inputs["baseline_sha256"]):
-            raise ValueError("holdout scoring input binding mismatch")
+        owns_snapshot = not self.connection.in_transaction
+        if owns_snapshot:
+            self.connection.execute("BEGIN")
+        try:
+            row = self.connection.execute(
+                "SELECT c.definition, i.exposure_id, s.definition FROM holdout_cohorts c "
+                "LEFT JOIN holdout_invalidated i ON i.cohort_id = c.cohort_id "
+                "LEFT JOIN holdout_scoring_inputs s ON s.cohort_id = c.cohort_id WHERE c.cohort_id = ?", (cohort_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("unknown cohort")
+            if row[1] is not None:
+                raise ValueError("cohort is invalidated by known exposure")
+            if not exposure_history_verified(self.connection, cohort_id, json.loads(row[0])):
+                raise ValueError("cohort exposure history is unverified")
+            if row[2] is None:
+                raise ValueError("holdout scoring inputs are not fixed")
+            inputs = json.loads(row[2])
+        finally:
+            if owns_snapshot:
+                self.connection.execute("ROLLBACK")
         if (inputs.get("scorer_sha256") != _digest(Path(scorer.__file__).read_bytes())
                 or inputs.get("runner_sha256") != _digest(Path(__file__).read_bytes())
                 or inputs.get("runtime") != _runtime()):
             raise ValueError("holdout scoring code or runtime changed")
+        dataset_hash, dataset = self._artifact(inputs["dataset_id"], "holdout_dataset", "protected")
+        baseline_hash, baseline = self._artifact(inputs["baseline_id"], "baseline_model", "research")
+        if (dataset_hash, baseline_hash) != (inputs["dataset_sha256"], inputs["baseline_sha256"]):
+            raise ValueError("holdout scoring input binding mismatch")
         return inputs, dataset, baseline
 
     def score_and_finish(self, query_id, policy, review):

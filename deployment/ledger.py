@@ -3,7 +3,7 @@
 import json
 import hashlib
 
-from evaluation.holdout import _hash, evaluate_gate
+from evaluation.holdout import _hash, evaluate_gate, exposure_history_verified
 from registry.store import _identifier, _json, _now
 
 
@@ -48,10 +48,7 @@ class DeploymentLedger:
                 raise ValueError("inconsistent receipt content")
         except (ValueError, TypeError, KeyError) as exc:
             raise ValueError("holdout receipt is missing or inconsistent") from exc
-        history_hash = json.loads(row[3])["exposure_history_sha256"]
-        snapshot = self.connection.execute("SELECT 1 FROM holdout_cohort_histories WHERE cohort_id = ? AND history_sha256 = ?", (row[5], history_hash)).fetchone()
-        attestation = self.connection.execute("SELECT 1 FROM holdout_history_attestations WHERE cohort_id = ?", (row[5],)).fetchone()
-        if snapshot is None and attestation is None:
+        if not exposure_history_verified(self.connection, row[5], cohort):
             raise ValueError("holdout exposure history is unverified")
 
     def _check_package(self, candidate_id, package_sha256):

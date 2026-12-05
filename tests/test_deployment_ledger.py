@@ -6,7 +6,7 @@ import unittest
 
 from deployment.ledger import DeploymentLedger
 from evaluation.holdout import COMPONENTS, HoldoutLedger, policy_hash
-from registry.store import Registry
+from registry.store import Registry, _json
 
 
 class SyntheticDeploymentLedger(DeploymentLedger):
@@ -139,6 +139,42 @@ class DeploymentLedgerTests(unittest.TestCase):
         self.registry.connection.execute("DELETE FROM holdout_receipts WHERE query_id = ?", (self.query,))
         with self.assertRaisesRegex(ValueError, "receipt"):
             self.prepare()
+
+    def _assert_unverified_history_blocks_deployment(self):
+        request = self.ledger.get_request("request")
+        self.assertEqual(request["state"], "prepared")
+        with self.assertRaisesRegex(ValueError, "holdout exposure history is unverified"):
+            self.prepare("denied-request")
+        with self.assertRaisesRegex(ValueError, "unknown deployment request"):
+            self.ledger.get_request("denied-request")
+        with self.assertRaisesRegex(ValueError, "holdout exposure history is unverified"):
+            self.ledger.claim_send("request")
+        self.assertEqual(self.ledger.get_request("request"), request)
+
+    def test_corrupted_exposure_history_blocks_preparation_and_claim(self):
+        self.prepare()
+        holdout = HoldoutLedger(self.registry)
+        exposure = {"start": "2030-01-01", "end": "2030-01-31", "label_start": "2030-01-02", "label_end": "2030-04-30",
+                    "target": "target_jupiter_60", "source": "diagnostics", "evidence_sha256": "f" * 64}
+        holdout.record_exposure("disjoint", exposure)
+        self.prepare()
+        changed = _json([{"exposure_id": "disjoint", "definition": exposure}])
+        self.registry.connection.execute(
+            "UPDATE holdout_history_snapshots SET snapshot=? WHERE sha256="
+            "(SELECT history_sha256 FROM holdout_cohort_histories WHERE cohort_id=?)", (changed, "cohort")
+        )
+        self._assert_unverified_history_blocks_deployment()
+
+    def test_overlapping_live_exposure_blocks_deployment_even_without_invalidation_record(self):
+        self.prepare()
+        holdout = HoldoutLedger(self.registry)
+        holdout.record_exposure("overlap", {"start": "2021-01-04", "end": "2021-01-08",
+                                           "label_start": "2021-02-01", "label_end": "2021-05-03",
+                                           "target": "target_jupiter_60", "source": "diagnostics",
+                                           "evidence_sha256": "f" * 64})
+        removed = self.registry.connection.execute("DELETE FROM holdout_invalidated WHERE cohort_id=?", ("cohort",))
+        self.assertEqual(removed.rowcount, 1)
+        self._assert_unverified_history_blocks_deployment()
 
     def test_late_exposure_blocks_prepared_send(self):
         self.prepare()

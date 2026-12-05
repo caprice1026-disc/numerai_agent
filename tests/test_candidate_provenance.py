@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import cloudpickle
 import lightgbm
@@ -157,6 +158,21 @@ class CandidateProvenanceTests(unittest.TestCase):
         self.registry.connection.execute("DELETE FROM holdout_scoring_inputs WHERE cohort_id = ?", ("cohort",))
         with self.assertRaisesRegex(ValueError, "before any query"):
             HoldoutScoring(self.registry).configure("cohort", "dataset", "baseline")
+
+    def test_unverified_exposure_history_blocks_scoring_and_verification_before_reading_inputs(self):
+        query = self.pass_holdout()
+        receipt = self.holdout.get_protected_receipt(query)
+        self.registry.connection.execute(
+            "UPDATE holdout_history_snapshots SET snapshot = '{}' WHERE sha256 = ?",
+            (receipt["cohort"]["exposure_history_sha256"],),
+        )
+        scoring = HoldoutScoring(self.registry)
+        with patch.object(scoring, "_artifact", side_effect=AssertionError("artifact read before exposure check")):
+            with self.assertRaisesRegex(ValueError, "exposure history is unverified"):
+                scoring.score_and_finish(query, receipt["policy"], receipt["review"])
+            with self.assertRaisesRegex(ValueError, "exposure history is unverified"):
+                scoring.verify(query, self.candidate)
+        self.assertEqual(self.holdout.get_protected_receipt(query), receipt)
 
     def test_rejects_unbound_candidate_and_mismatched_component_kind(self):
         legacy = self.holdout.register_candidate(dict.fromkeys(self.contents, "a" * 64))

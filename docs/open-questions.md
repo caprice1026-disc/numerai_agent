@@ -24,7 +24,7 @@
 | Q11 | baselineの学習条件 | 自前の同fold LightGBMを主比較とする案 | features、seed、学習回数、early stopping、再現許容差を固定 | Phase 3 |
 | Q12 | 公開benchmarkのOOF性 | v6の全日付の学習履歴を確認したとは言えない | 上流の版と履歴を確認。未確認の間は補助比較 | Phase 3以降 |
 | Q13 | 昇格閾値と不確実性 | 平均差だけでは十分でない。時間依存と多重試行を考慮 | baselineの変動と期間長から条件を定め、Holdout照会前に固定 | Phase 6 |
-| Q14 | Holdout照会数・更新 | 1 campaign / 1凍結候補 / 1未使用cohort / 1照会を初期案とする | 候補系譜・日付区間・露出台帳・退役条件をspec化 | Phase 6 |
+| Q14 | Holdout照会数・更新 | 1 campaign / 1凍結候補 / 1未使用cohort / 1照会を初期案とする。登録時の露出履歴と後発の露出を照合する | 実 cohort のラベル期間・台帳に記録する露出の根拠・退役条件を確定する | Phase 6 |
 | Q15 | NCORRとcontribution | Corrが初期主目的。中立化指標は後に追加 | neutralizer、参照モデル、採点版、joinを固定して確認 | 基礎Corrの後 |
 
 ## 予算・記録・運用

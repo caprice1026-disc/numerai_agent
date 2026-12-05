@@ -10,7 +10,7 @@ import pandas as pd
 
 from evaluation import holdout_scoring, scorer
 from evaluation.candidate import inference_spec
-from evaluation.holdout import HoldoutLedger, _hash, policy_hash
+from evaluation.holdout import HoldoutLedger, _hash, exposure_history_verified, policy_hash
 from evaluation.holdout_scoring import HoldoutScoring, _digest
 from orchestrator import holdout_inference
 from registry.store import _json, _now
@@ -23,7 +23,7 @@ def _code_hashes():
     return {name: _digest((ROOT / name).read_bytes()) for name in (
         "orchestrator/holdout_inference.py", "orchestrator/holdout_inference_worker.py",
         "orchestrator/container_runner.py", "deployment/predict.py", "evaluation/candidate.py",
-        "evaluation/isolated_holdout.py", "registry/store.py")}
+        "evaluation/holdout.py", "evaluation/isolated_holdout.py", "registry/store.py")}
 
 
 class IsolatedHoldoutScoring(HoldoutScoring):
@@ -106,12 +106,11 @@ class IsolatedHoldoutScoring(HoldoutScoring):
         if not data.columns.is_unique or not set(keys + [target]).issubset(data.columns):
             raise ValueError("holdout dataset is missing keys or target")
         trial_id = self.registry.get_artifact(inputs["dataset_id"])["trial_id"]
-        holdout = HoldoutLedger(self.registry)
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             if self.connection.execute("SELECT 1 FROM holdout_invalidated WHERE cohort_id = ?", (cohort_id,)).fetchone():
                 raise ValueError("cohort is invalidated by known exposure")
-            if not holdout._history_verified(cohort_id, cohort):
+            if not exposure_history_verified(self.connection, cohort_id, cohort):
                 raise ValueError("cohort exposure history is unverified")
             checkpoint = self.connection.execute("SELECT evidence, sha256 FROM holdout_inference_checkpoints WHERE query_id = ?", (query_id,)).fetchone()
             prior_attempt = self.connection.execute("SELECT status FROM attempts WHERE attempt_id = ?", ("holdout-inference:" + query_id,)).fetchone()

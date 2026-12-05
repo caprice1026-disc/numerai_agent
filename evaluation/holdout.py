@@ -4,6 +4,7 @@ from datetime import date
 import hashlib
 import json
 import math
+import sqlite3
 import uuid
 
 from registry.store import _identifier, _json, _now
@@ -110,6 +111,70 @@ def _overlaps(first, second):
     return date_overlap or label_overlap
 
 
+def _cohort_label_bounds(definition):
+    start, end, label_start, label_end = [_date(definition[name]) for name in ("start", "end", "label_start", "label_end")]
+    if start > end or label_start > label_end or start > label_start or end > label_end:
+        raise ValueError("invalid cohort interval: label bounds must follow the corresponding data bounds")
+    return label_start, label_end
+
+
+def _validate_exposure(definition):
+    fields = {"start", "end", "label_start", "label_end", "target", "source", "evidence_sha256"}
+    if not isinstance(definition, dict) or set(definition) != fields:
+        raise ValueError("exposure definition has missing or unexpected fields")
+    start, end, label_start, label_end = [_date(definition[name]) for name in ("start", "end", "label_start", "label_end")]
+    if start > end or label_start > label_end:
+        raise ValueError("invalid exposure interval")
+    _identifier(definition["target"], "target")
+    _identifier(definition["source"], "source")
+    if not _hash(definition["evidence_sha256"]):
+        raise ValueError("exposure evidence must be a SHA-256 hash")
+
+
+def _read_exposures(connection):
+    result = {}
+    for exposure_id, encoded in connection.execute("SELECT exposure_id, definition FROM holdout_exposures"):
+        _identifier(exposure_id, "exposure_id")
+        definition = json.loads(encoded)
+        _validate_exposure(definition)
+        result[exposure_id] = definition
+    return result
+
+
+def _encode_history(exposures):
+    return _json([{"exposure_id": key, "definition": exposures[key]} for key in sorted(exposures)])
+
+
+def exposure_history_verified(connection, cohort_id, definition):
+    """登録時に固定した履歴と、その後に記録された露出を照合する。"""
+    try:
+        _cohort_label_bounds(definition)
+        row = connection.execute(
+            "SELECT h.history_sha256, s.snapshot FROM holdout_cohort_histories h "
+            "LEFT JOIN holdout_history_snapshots s ON s.sha256 = h.history_sha256 WHERE h.cohort_id = ?",
+            (cohort_id,),
+        ).fetchone()
+        if row is None:
+            legacy = connection.execute(
+                "SELECT a.history_sha256, s.snapshot, a.audit_sha256 FROM holdout_history_attestations a "
+                "LEFT JOIN holdout_history_snapshots s ON s.sha256 = a.history_sha256 WHERE a.cohort_id = ?",
+                (cohort_id,),
+            ).fetchone()
+            if legacy is None or not _hash(legacy[2]):
+                return False
+            row = legacy[:2]
+        elif row[0] != definition["exposure_history_sha256"]:
+            return False
+        digest, snapshot = row
+        if not _hash(digest) or not isinstance(snapshot, str) or hashlib.sha256(snapshot.encode("utf-8")).hexdigest() != digest:
+            return False
+        current = _read_exposures(connection)
+        frozen = {entry["exposure_id"]: current[entry["exposure_id"]] for entry in json.loads(snapshot)}
+        return snapshot == _encode_history(frozen) and not any(_overlaps(definition, item) for item in current.values())
+    except (KeyError, TypeError, ValueError, sqlite3.OperationalError):
+        return False
+
+
 class HoldoutLedger:
     def __init__(self, registry):
         self.connection = registry.connection
@@ -156,18 +221,18 @@ class HoldoutLedger:
             );
         """)
 
-    def _history(self):
-        rows = self.connection.execute("SELECT exposure_id, definition FROM holdout_exposures ORDER BY exposure_id")
-        return _json([{"exposure_id": exposure_id, "definition": json.loads(definition)} for exposure_id, definition in rows])
-
     def exposure_history_hash(self):
-        return hashlib.sha256(self._history().encode("utf-8")).hexdigest()
+        history = _encode_history(_read_exposures(self.connection))
+        return hashlib.sha256(history.encode("utf-8")).hexdigest()
 
     def _history_verified(self, cohort_id, definition):
-        snapshot = self.connection.execute("SELECT 1 FROM holdout_cohort_histories WHERE cohort_id = ? AND history_sha256 = ?",
-                                           (cohort_id, definition["exposure_history_sha256"])).fetchone()
-        attestation = self.connection.execute("SELECT 1 FROM holdout_history_attestations WHERE cohort_id = ?", (cohort_id,)).fetchone()
-        return snapshot is not None or attestation is not None
+        return exposure_history_verified(self.connection, cohort_id, definition)
+
+    def _store_history(self, digest, history):
+        self.connection.execute("INSERT OR IGNORE INTO holdout_history_snapshots VALUES (?, ?, ?)",
+                                (digest, history, _now()))
+        if self.connection.execute("SELECT snapshot FROM holdout_history_snapshots WHERE sha256 = ?", (digest,)).fetchone() != (history,):
+            raise ValueError("stored exposure history snapshot differs")
 
     def attest_legacy_cohort(self, cohort_id, audit_sha256):
         """旧cohortの履歴を別途監査した証拠に基づき、現在の台帳snapshotと紐付ける。"""
@@ -178,20 +243,25 @@ class HoldoutLedger:
             row = self.connection.execute("SELECT definition FROM holdout_cohorts WHERE cohort_id = ?", (cohort_id,)).fetchone()
             if row is None:
                 raise ValueError("unknown cohort")
+            if self.connection.execute("SELECT 1 FROM holdout_cohort_histories WHERE cohort_id = ?", (cohort_id,)).fetchone():
+                raise ValueError("legacy audit requires a cohort without a registered history")
+            if self.connection.execute("SELECT 1 FROM holdout_invalidated WHERE cohort_id = ?", (cohort_id,)).fetchone():
+                raise ValueError("cohort is invalidated by known exposure")
+            definition = json.loads(row[0])
             existing = self.connection.execute("SELECT audit_sha256 FROM holdout_history_attestations WHERE cohort_id = ?", (cohort_id,)).fetchone()
             if existing:
                 if existing[0] != audit_sha256:
                     raise ValueError("cohort already has a different audit")
             else:
-                if self.connection.execute("SELECT 1 FROM holdout_invalidated WHERE cohort_id = ?", (cohort_id,)).fetchone():
-                    raise ValueError("cohort is invalidated by known exposure")
-                history = self._history()
-                if any(_overlaps(json.loads(row[0]), item["definition"]) for item in json.loads(history)):
+                exposures = _read_exposures(self.connection)
+                if any(_overlaps(definition, item) for item in exposures.values()):
                     raise ValueError("cohort overlaps a known exposure")
+                history = _encode_history(exposures)
                 digest = hashlib.sha256(history.encode("utf-8")).hexdigest()
-                now = _now()
-                self.connection.execute("INSERT OR IGNORE INTO holdout_history_snapshots VALUES (?, ?, ?)", (digest, history, now))
-                self.connection.execute("INSERT INTO holdout_history_attestations VALUES (?, ?, ?, ?)", (cohort_id, digest, audit_sha256, now))
+                self._store_history(digest, history)
+                self.connection.execute("INSERT INTO holdout_history_attestations VALUES (?, ?, ?, ?)", (cohort_id, digest, audit_sha256, _now()))
+            if not self._history_verified(cohort_id, definition):
+                raise ValueError("cohort exposure history is unverified")
             self.connection.execute("COMMIT")
         except Exception:
             self.connection.execute("ROLLBACK")
@@ -199,16 +269,7 @@ class HoldoutLedger:
 
     def record_exposure(self, exposure_id, definition):
         _identifier(exposure_id, "exposure_id")
-        fields = {"start", "end", "label_start", "label_end", "target", "source", "evidence_sha256"}
-        if not isinstance(definition, dict) or set(definition) != fields:
-            raise ValueError("exposure definition has missing or unexpected fields")
-        start, end, label_start, label_end = [_date(definition[name]) for name in ("start", "end", "label_start", "label_end")]
-        if start > end or label_start > label_end:
-            raise ValueError("invalid exposure interval")
-        _identifier(definition["target"], "target")
-        _identifier(definition["source"], "source")
-        if not _hash(definition["evidence_sha256"]):
-            raise ValueError("exposure evidence must be a SHA-256 hash")
+        _validate_exposure(definition)
         encoded = _json(definition)
         self.connection.execute("BEGIN IMMEDIATE")
         try:
@@ -243,9 +304,7 @@ class HoldoutLedger:
                   "policy_sha256", "exposure_history_sha256", "max_queries"}
         if not isinstance(definition, dict) or set(definition) != fields:
             raise ValueError("cohort definition has missing or unexpected fields")
-        start, end, label_start, label_end = [_date(definition[name]) for name in ("start", "end", "label_start", "label_end")]
-        if start > end or label_start > label_end:
-            raise ValueError("invalid cohort interval")
+        label_start, label_end = _cohort_label_bounds(definition)
         if not isinstance(definition["target"], str) or not definition["target"].startswith("target_"):
             raise ValueError("target must be explicit")
         if not all(_hash(definition[name]) for name in ("dataset_sha256", "coverage_sha256", "policy_sha256", "exposure_history_sha256")):
@@ -263,18 +322,18 @@ class HoldoutLedger:
                 if not self._history_verified(cohort_id, definition):
                     raise ValueError("existing cohort exposure history is unverified")
             else:
-                history = self._history()
+                exposures = _read_exposures(self.connection)
+                history = _encode_history(exposures)
                 history_hash = hashlib.sha256(history.encode("utf-8")).hexdigest()
                 if history_hash != definition["exposure_history_sha256"]:
                     raise ValueError("exposure history snapshot does not match")
-                for exposure in json.loads(history):
-                    if _overlaps(exposure["definition"], definition):
+                for exposure in exposures.values():
+                    if _overlaps(exposure, definition):
                         raise ValueError("cohort overlaps a known exposure")
                 for (old_json,) in self.connection.execute("SELECT definition FROM holdout_cohorts"):
                     if _overlaps(json.loads(old_json), definition):
                         raise ValueError("cohort date or label interval overlaps an existing cohort")
-                self.connection.execute("INSERT OR IGNORE INTO holdout_history_snapshots VALUES (?, ?, ?)",
-                                        (history_hash, history, _now()))
+                self._store_history(history_hash, history)
                 self.connection.execute("INSERT INTO holdout_cohorts VALUES (?, ?, ?, ?, ?, ?)",
                                         (cohort_id, encoded, label_start.isoformat(), label_end.isoformat(), limit, _now()))
                 self.connection.execute("INSERT INTO holdout_cohort_histories VALUES (?, ?)", (cohort_id, history_hash))
