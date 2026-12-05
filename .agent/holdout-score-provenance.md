@@ -45,7 +45,7 @@ evaluation/candidate.py は候補を７種類の実ファイルに結び付け�
 
 ## Validation and Acceptance
 
-候補と基準の予測を実際に計算した場合に限り、提出前の採点証拠検査を通す。候補、データ、基準、スコアラーまたは評価結果が変更されれば検査は失敗する。独立レビューが未検証のため本番用の準備と送信開始は常に拒否する。既存の低水準台帳単体のテストは合成値を使って続けられる。全ての通常テストが成功する。
+候補と基準の予測を実際に計算した場合に限り、採点証拠検査を通す。候補、データ、基準、スコアラーまたは評価結果が変更されれば検査は失敗する。照合付き提出台帳は、隔離推論の証拠、署名済みレビュー、保存予測からの指標の再計算を要求する。[採点結果の再照合](holdout-metric-replay.md)
 
 ## Idempotence and Recovery
 
@@ -59,6 +59,8 @@ SQLite の新しい表は追加のみとする。結果確定後に証拠保存�
 
 標準ライブラリ、pandas、LightGBM、既存の numerai-tools scorer と Registry を使う。基準モデルは `baseline_model`、評価データは protected の `holdout_dataset` として Registry に登録する。候補は既存の CandidateFiles から取得する。
 
-`HoldoutScoring(registry).configure(cohort_id, dataset_artifact_id, baseline_artifact_id)` を cohort 作成後、最初の照会予約前に呼ぶ。候補を予約・claim した後に `score_and_finish(query_id, policy, review)` を呼び、返された pass または fail を使う。採点証拠は同じ SQLite に追加され、`VerifiedDeploymentLedger` が照合するが、独立reviewの実体を検証できないため準備と送信開始は拒否する。runtime は候補のパッケージ化環境と一致する必要がある。
+旧式の単一プロセス試験では、最初の照会予約前に `HoldoutScoring(registry).configure(cohort_id, dataset_artifact_id, baseline_artifact_id)` を呼ぶ。候補を予約・claim した後、`score_and_finish(query_id, policy, review)` が pass または fail を返し、採点証拠を同じ SQLite に追加する。提出準備で照合する採点には `IsolatedHoldoutScoring` と署名済みレビューを使う。runtime は候補のパッケージ化環境と一致する必要がある。[独立レビューの検証](holdout-independent-review.md)
 
 2026-12-05 更新: 事前固定の対象に採点コードと主要ライブラリ版を加え、合成データと全統合テストの結果、未完成の保護境界を記録した。その後、独立reviewの実体が未検証のため、VerifiedDeploymentLedger は本番向けの準備と送信開始を拒否するよう変更した。合成テストだけがこの検査を明示的に置き換える。
+
+2026-12-05 追記。後続の実装で、署名済みレビューと隔離採点が一致する合成候補のローカル提出準備を確認した。保存予測と固定ラベルの再採点結果も照合する。[採点結果の再照合](holdout-metric-replay.md)

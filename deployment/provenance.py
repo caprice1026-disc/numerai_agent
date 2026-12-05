@@ -7,6 +7,7 @@ from deployment import package
 from deployment.ledger import DeploymentLedger
 from evaluation.candidate import CandidateFiles, inference_spec
 from evaluation.holdout_review import verify_review
+from evaluation.holdout_replay import verify_metrics
 from evaluation.isolated_holdout import IsolatedHoldoutScoring
 from registry.store import _now
 
@@ -111,6 +112,7 @@ class VerifiedDeploymentLedger(DeploymentLedger):
         receipt, = self.connection.execute("SELECT receipt_json FROM holdout_receipts WHERE query_id = ?", (query_id,)).fetchone()
         if review["candidate_id"] != candidate_id or json.loads(receipt)["review"] != review:
             raise ValueError("signed independent review differs from the holdout receipt")
+        verify_metrics(self.scoring, query_id)
 
     def _check_package(self, candidate_id, package_sha256):
         self.packages.verify(candidate_id, package_sha256, self.registry)

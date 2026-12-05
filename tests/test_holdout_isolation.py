@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import lightgbm as lgb
 import numpy as np
@@ -16,6 +17,7 @@ import pandas as pd
 from evaluation.scorer import score
 from evaluation.candidate import CandidateFiles
 from evaluation.holdout import HoldoutLedger, policy_hash
+from evaluation.holdout_replay import verify_metrics
 from evaluation.holdout_review import NAMESPACE, review_payload, verify_review
 from evaluation.isolated_holdout import IsolatedHoldoutScoring
 from deployment import package, predict
@@ -165,6 +167,10 @@ class HoldoutIsolationTests(unittest.TestCase):
                 self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
                 self.assertEqual(holdout.get_protected_receipt(query)["review"], review)
                 scoring.verify(query, candidate_id)
+                database = root / "registry.sqlite"
+                before_replay = database.read_bytes()
+                verify_metrics(scoring, query)
+                self.assertEqual(database.read_bytes(), before_replay)
                 self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
                 attempt = registry.get_attempt("holdout-inference:" + query)
                 registry.connection.execute("DELETE FROM holdout_scoring_proofs WHERE query_id = ?", (query,))
@@ -242,6 +248,12 @@ class HoldoutIsolationTests(unittest.TestCase):
         deployment = VerifiedDeploymentLedger(registry, **review_options)
         with self.assertRaisesRegex(ValueError, "package is not bound to candidate"):
             deployment.prepare(**dict(request, package_sha256="d" * 64))
+        receipt = HoldoutLedger(registry).get_protected_receipt(query)
+        mismatched_metrics = dict(receipt["metrics"], mean_difference=0.0)
+        with patch("evaluation.holdout_replay._replay_metrics", return_value=mismatched_metrics) as replay:
+            with self.assertRaisesRegex(ValueError, "metrics|difference"):
+                deployment.prepare(**request)
+        replay.assert_called()
         self.assertIsNone(registry.connection.execute("SELECT 1 FROM deployment_requests").fetchone())
         deployment.prepare(**request)
         prepared = deployment.get_request("request")
@@ -250,6 +262,9 @@ class HoldoutIsolationTests(unittest.TestCase):
         self.assertIsNone(prepared["remote_id"])
         with self.assertRaisesRegex(ValueError, "signed independent review differs"):
             VerifiedDeploymentLedger(registry, **mismatched).claim_send("request")
+        with patch("evaluation.holdout_replay._replay_metrics", return_value=mismatched_metrics):
+            with self.assertRaisesRegex(ValueError, "isolated holdout metrics differ from replayed predictions"):
+                deployment.claim_send("request")
         self.assertEqual(deployment.get_request("request"), prepared)
 
 
