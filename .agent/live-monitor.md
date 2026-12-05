@@ -12,6 +12,7 @@
 - [x] (2026-12-05) 取得した状態を検証し、未観測・不整合・暫定・確定済み記録を混同しない読み取り処理を実装した。
 - [x] (2026-12-05) 現行状態を既存の提出台帳へ idempotent に記録する経路とテストを追加した。
 - [x] (2026-12-05) 合成応答と公開 round API、実アカウントの空の提出状態を読み取り確認した。非空の実応答は未検証。
+- [x] (2026-12-05) 提出要求で固定した期待銘柄数を観測保存時に照合し、合成応答と一時台帳で検証した。
 
 ## Surprises & Discoveries
 
@@ -29,9 +30,11 @@
 
 読み取りと台帳への観測保存を実装し、公開 API を含む個別テスト6件が成功した。実アカウントの round 1413 では選択済み提出が観測されず、スコアは返らなかった。提出・スコアが存在する実応答、定期実行、通知、候補と remote 提出の対応は未検証または未実装。API 呼び出しは読み取りのみ。
 
+期待銘柄数を固定した要求では、同じ正の整数を使った観測だけを保存する。`counts_match` は受理数と送信数の両方がその期待値に一致する場合の状態である。期待銘柄数を登録していない要求には従来の照合を適用する。
+
 ## Context and Orientation
 
-`deployment/numerai.py` の `read_model_state(api, model_id)` は認証済み NumerAPI に対して model upload と submission を読み、round 番号を返す。`deployment/ledger.py` の `record_observation` は送信状態が sending、unknown、tracking の要求に JSON を重複なく記録する。`monitoring/` は現在 README だけで実装がない。NumerAPI の `list_rounds(number=..., limit=...)` と `submission_scores(model_id, ...)` は読み取りであり、credential は呼び出し側から渡す API object に保持する。
+`deployment/numerai.py` の `read_model_state(api, model_id)` は認証済み NumerAPI に対して model upload と submission を読み、round 番号を返す。`deployment/ledger.py` の `record_observation` は送信状態が sending、unknown、tracking の要求に JSON を重複なく記録する。`monitoring/live.py` がラウンドの観測と提出台帳への保存を担当する。NumerAPI の `list_rounds(number=..., limit=...)` と `submission_scores(model_id, ...)` は読み取りであり、credential は呼び出し側から渡す API object に保持する。
 
 ## Plan of Work
 
@@ -55,4 +58,4 @@ API 呼び出しは読み取りのみ。ローカルの観測記録は既存の 
 
 ## Interfaces and Dependencies
 
-NumerAPI 3.1.1、標準ライブラリ、`deployment.numerai.read_model_state` と `deployment.ledger.DeploymentLedger` を使う。`monitoring.live.read_round(api, model_id, round_number, expected_tickers=None)` は観測時刻を自身で記録し JSON 化可能な辞書を返す。`record_round(ledger, request_id, observation_id, report)` は model ID と round の一致を確認して既存 ledger に保存する。
+NumerAPI 3.1.1、標準ライブラリ、`deployment.numerai.read_model_state` と `deployment.ledger.DeploymentLedger` を使う。`monitoring.live.read_round(api, model_id, round_number, expected_tickers=None)` は観測時刻を自身で記録し JSON 化可能な辞書を返す。`record_round(ledger, request_id, observation_id, report)` は model ID、round、要求で固定した期待銘柄数を確認して既存 ledger に保存する。

@@ -135,6 +135,20 @@ class LiveMonitorTests(unittest.TestCase):
                     record_round(ledger, "request", "obs-1", dict(report, coverage="unknown"))
                 with self.assertRaisesRegex(ValueError, "does not match"):
                     record_round(ledger, "request", "obs-2", dict(report, model_id="different"))
+
+                registry.connection.execute("INSERT INTO deployment_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                            ("pinned", "model-2", 1413, "candidate", "query", "package",
+                                             '{"expected_tickers":3}', "tracking", "remote-2", "time"))
+                pinned = dict(report, model_id="model-2")
+                for count in (4, None, "3", 3.0, True):
+                    with self.subTest(count=count), self.assertRaisesRegex(ValueError, "expected_tickers"):
+                        record_round(ledger, "pinned", "obs-3", dict(pinned, expected_tickers=count))
+                missing = {key: value for key, value in pinned.items() if key != "expected_tickers"}
+                with self.assertRaisesRegex(ValueError, "expected_tickers"):
+                    record_round(ledger, "pinned", "obs-3", missing)
+                self.assertEqual(ledger.observations("pinned"), [])
+                record_round(ledger, "pinned", "obs-3", pinned)
+                self.assertEqual([item["observation"] for item in ledger.observations("pinned")], [pinned])
             finally:
                 registry.close()
 

@@ -185,9 +185,14 @@ def read_round(api, model_id, round_number, expected_tickers=None):
 
 
 def record_round(ledger, request_id, observation_id, report):
-    """要求とモデル・round が一致する観測だけを既存台帳へ保存する。"""
+    """モデル、ラウンド、固定済みの銘柄数を照合して観測を保存する。"""
     request = ledger.get_request(request_id)
     if (not isinstance(report, dict) or report.get("version") != "live-monitor-v1"
             or report.get("model_id") != request["model_id"] or report.get("round_number") != request["round_number"]):
         raise ValueError("observation does not match deployment request")
+    expected = request["spec"].get("expected_tickers")
+    if expected is not None:
+        observed = report.get("expected_tickers")
+        if type(expected) is not int or expected <= 0 or type(observed) is not int or observed != expected:
+            raise ValueError("observation expected_tickers does not match deployment request")
     ledger.record_observation(request_id, observation_id, report)

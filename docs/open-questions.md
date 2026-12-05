@@ -35,7 +35,7 @@
 | Q17 | Registryの物理構成 | SQLite単一writer + artifact storeを初期案とする | 実験量、並列数、永続化・復旧要件を確認 | Phase 4 |
 | Q18 | 実験artifactの保存期間 | 全trialの証拠と系譜を残す方針 | 容量・バックアップ・hash参照を決める。棄却を理由に証拠を消さない | Phase 4 |
 | Q19 | v6 Diagnosticsのfield | 文書・SDKに新旧差がある | MCP tools/list、GraphQL schema、実応答を照合 | Phase 7 |
-| Q20 | 利用可能なmodel runtime | 標準ホスト条件と呼出形は確認 | 実際のimage一覧・依存・推論の受理を確認 | Phase 7 |
+| Q20 | 利用可能なmodel runtime | 標準ホスト条件に合わせたローカル派生イメージで、ラウンド1413の全特徴量・公式ベンチマークによる推論を再現し、CPU制限・メモリ・実行時間を確認した | アカウントで選べるimage一覧、依存版と本番ホストでの推論の受理を確認 | Phase 7 |
 | Q21 | Numerai認可scope | 読取・提出・stakingの分離が必要 | 各adapterに必要なscopeだけを付与。任意GraphQLの権限も確認 | Phase 7 |
 | Q21a | 評価環境と提出環境の分離 | 非 root・ネットワークなしの Linux コンテナで準備証明を検証し、評価側の合成ラベルと台帳を開けないことを確認した | 本番の実行主体、鍵の配備と更新、評価台帳のアクセス制御、送信開始時の再検証を確認 | Phase 6/7 |
 | Q22 | round別score configuration | v6のneutral指標への移行説明あり。旧roundは旧設定 | live API応答とroundへ紐付け、重みをコードへ恒久固定しない | Phase 7 |
