@@ -4,7 +4,7 @@
 
 ## 目的
 
-研究手順を比較する前に、対照と候補、共通条件、予算、選択課題と確認課題を固定する。同じ課題を別名で使う場合や、すでに開示された課題を確認に使う場合を、同じ台帳の中で拒否する。選択課題の比較を記録した後にだけ、未使用の確認課題を一度予約できる。
+研究手順を比較する前に、対照と候補、共通条件、予算、選択課題と確認課題を固定する。同じ課題を別名で使う場合や、すでに開示された課題を確認に使う場合を、同じ台帳の中で拒否する。現在の確認予約には選択結果に対する独立評価者の署名も必要である。[評価証明と確認予約](meta-evaluator-attestation.md)
 
 ## Progress
 
@@ -35,8 +35,8 @@
 
 リポジトリルートで `python -m meta_research.suite_ledger <db> register <plan.json>` を実行する。計画には `selection`、`confirmation`、`seeds`、`model_holdout_sha256`、`methods`、`conditions`、`budget` が必要。課題は `id`、研究側へ提示する JSON オブジェクト `input`、主要資料と採点規則の `source_sha256`、`rubric_sha256` を持つ。派生資料でも元資料の識別子を共有する。`conditions` は `shadow.CONDITION_KEYS` から台帳が計算する `suite` と `data` を除いた項目を持つ。`budget` は各段階の各手順に同じ上限を与える。
 
-同じ `<db>` に既知の露出を `expose <cases.json>` で登録する。開示前に `reserve <study-id> <selection|confirmation> <cases.json>` を実行する。完了したら、返された条件・予算、実行結果を含む `control`、`candidate` の JSON を `finish <study-id> <selection|confirmation> <arms.json>` に渡す。課題、正解、元資料、台帳を保護された評価側の領域に置き、渡す課題を選んでから予約する。採点結果の復元は同じ完了記録の再送に限る。
+同じ `<db>` に既知の露出を `expose <cases.json>` で登録する。開示前に `reserve <study-id> <selection|confirmation> <cases.json>` を実行する。完了したら、返された条件・予算、実行結果を含む `control`、`candidate` の JSON を `finish <study-id> <selection|confirmation> <arms.json>` に渡す。`finish` は比較結果を保存する。確認予約に使うには、事前登録した独立評価者の署名を台帳で検証する。課題、正解、元資料、台帳を保護された評価側の領域に置く。採点結果の復元は同じ完了記録の再送に限る。[確認予約の現行手順](meta-evaluator-attestation.md)
 
 ## 検証と復旧
 
-`python -m unittest discover -s tests -p test_meta_suite_ledger.py -v` で、合成入力を使い登録から両段階の完了まで確認する。確認課題を先に予約する、別名で露出済み課題を使う、同じ段階を再試行する、手順や条件を変える場合は拒否する。実行中断時も露出を維持する。自動採用は既存比較器の判定に従う。
+`python -m unittest discover -s tests -p test_meta_suite_ledger.py -v` で、合成入力と一時鍵を使い登録から両段階まで確認する。確認課題を先に予約する、署名のない結果から開示する、別名で露出済み課題を使う、同じ段階を再試行する、手順や条件を変える場合は拒否する。実行中断時も露出を維持する。

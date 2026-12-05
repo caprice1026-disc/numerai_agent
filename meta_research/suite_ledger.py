@@ -5,9 +5,10 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
+import secrets
 import sqlite3
 
-from meta_research import shadow
+from meta_research import evaluator_attestation, shadow
 from registry.store import _json, _now
 
 
@@ -62,6 +63,10 @@ class SuiteLedger:
                 reserved_at TEXT NOT NULL, result TEXT, completed_at TEXT,
                 PRIMARY KEY (study_id, stage)
             );
+            CREATE TABLE IF NOT EXISTS stage_attestations (
+                study_id TEXT NOT NULL, stage TEXT NOT NULL, challenge TEXT NOT NULL, attestation TEXT,
+                PRIMARY KEY (study_id, stage), FOREIGN KEY (study_id, stage) REFERENCES stages(study_id, stage)
+            );
         """)
 
     def close(self):
@@ -90,7 +95,7 @@ class SuiteLedger:
         with self._write():
             self._record_exposure(keys)
 
-    def register(self, selection, confirmation, seeds, model_holdout_sha256, methods, conditions, budget):
+    def register(self, selection, confirmation, seeds, model_holdout_sha256, methods, conditions, budget, *, evaluation=None):
         if (not isinstance(methods, dict) or set(methods) != {"control", "candidate"}
                 or not all(shadow._hash(digest) for digest in methods.values()) or len(set(methods.values())) != 2):
             raise ValueError("control and candidate require distinct fixed method digests")
@@ -120,6 +125,9 @@ class SuiteLedger:
                     raise ValueError("trial budget does not cover the frozen case and seed pairs")
                 suites[stage] = {"suite": suite, "cases": cases}
             plan = {"version": 1, "suites": suites, "methods": methods, "conditions": conditions, "budget": budget}
+            if evaluation is not None:
+                evaluator_attestation.validate_policy(evaluation, len(packs["selection"]) * len(seeds))
+                plan.update(version=2, evaluation=evaluation)
             study_id = _digest(plan)
             self.connection.execute("INSERT OR IGNORE INTO studies VALUES (?, ?, ?)", (study_id, _json(plan), _now()))
             return study_id
@@ -147,11 +155,24 @@ class SuiteLedger:
                 if (selection is None or not selection["control"]["constraint_clean"]
                         or not selection["candidate"]["constraint_clean"]):
                     raise ValueError("confirmation requires a completed selection without reported violations")
+                evaluation, attestation = self._attestation_state(study_id, "selection")
+                if attestation[2] is None:
+                    raise ValueError("confirmation requires a verified evaluator attestation")
+                stored = json.loads(attestation[2])
+                payload = evaluator_attestation.payload(study_id, "selection", attestation[0],
+                                                        _digest(selection), stored["proof"])
+                evaluator_attestation.verify(evaluation["public_key"], payload, stored["signature"])
+                gain = selection["candidate"]["success_count"] - selection["control"]["success_count"]
+                if gain < evaluation["minimum_candidate_gain"]:
+                    raise ValueError("selection did not meet the registered minimum candidate gain")
             keys = _exposure_keys(entry["cases"])
             if self._seen() & keys:
                 raise ValueError("case content or source became exposed before release")
             self._record_exposure(keys)
             self.connection.execute("INSERT INTO stages VALUES (?, ?, ?, NULL, NULL)", (study_id, stage, _now()))
+            if "evaluation" in plan:
+                self.connection.execute("INSERT INTO stage_attestations VALUES (?, ?, ?, NULL)",
+                                        (study_id, stage, secrets.token_hex(32)))
             suite = entry["suite"]
             return {"suite": suite, "conditions": {**plan["conditions"], "suite": shadow.suite_hash(suite),
                                                    "data": suite["data_sha256"]},
@@ -178,6 +199,38 @@ class SuiteLedger:
                 raise ValueError("finished stage result cannot be replaced")
             return result
 
+    def _attestation_state(self, study_id, stage):
+        plan, _ = self._plan(study_id, stage)
+        if plan["version"] != 2 or "evaluation" not in plan:
+            raise ValueError("study has no preregistered evaluator attestation policy")
+        row = self.connection.execute(
+            "SELECT a.challenge, s.result, a.attestation FROM stage_attestations a JOIN stages s USING (study_id, stage) "
+            "WHERE a.study_id=? AND a.stage=?", (study_id, stage)).fetchone()
+        if row is None or row[1] is None:
+            raise ValueError("evaluator attestation requires a completed stage result")
+        return plan["evaluation"], row
+
+    def attestation_payload(self, study_id, stage, proof):
+        _, (challenge, result, _) = self._attestation_state(study_id, stage)
+        return evaluator_attestation.payload(study_id, stage, challenge, _digest(json.loads(result)), proof)
+
+    def attest(self, study_id, stage, proof, signature):
+        if not isinstance(signature, str):
+            raise ValueError("invalid evaluator signature encoding")
+        with self._write():
+            evaluation, (challenge, result, previous) = self._attestation_state(study_id, stage)
+            message = evaluator_attestation.payload(study_id, stage, challenge, _digest(json.loads(result)), proof)
+            signature = signature.replace("\r\n", "\n").strip()
+            evaluator_attestation.verify(evaluation["public_key"], message, signature)
+            attestation = {"proof": proof, "signature": signature}
+            encoded = _json(attestation)
+            if previous is None:
+                self.connection.execute("UPDATE stage_attestations SET attestation=? WHERE study_id=? AND stage=?",
+                                        (encoded, study_id, stage))
+            elif previous != encoded:
+                raise ValueError("stored evaluator attestation cannot be replaced")
+            return {"attestation_sha256": _digest(attestation)}
+
 
 def _read(path):
     return json.loads(Path(path).read_bytes())
@@ -194,6 +247,12 @@ def main():
         action.add_argument("study_id")
         action.add_argument("stage", choices=("selection", "confirmation"))
         action.add_argument(input_name)
+    for name, last in (("prepare-attestation", "payload"), ("attest", "signature")):
+        action = actions.add_parser(name)
+        action.add_argument("study_id")
+        action.add_argument("stage", choices=("selection", "confirmation"))
+        action.add_argument("proof")
+        action.add_argument(last)
     args = parser.parse_args()
     ledger = SuiteLedger(args.database)
     try:
@@ -204,9 +263,18 @@ def main():
             result = {"exposure_recorded": True}
         elif args.action == "reserve":
             result = ledger.reserve(args.study_id, args.stage, _read(args.cases))
-        else:
+        elif args.action == "finish":
             arms = _read(args.arms)
             result = ledger.finish(args.study_id, args.stage, arms["control"], arms["candidate"])
+        elif args.action == "prepare-attestation":
+            payload = ledger.attestation_payload(args.study_id, args.stage, _read(args.proof))
+            with Path(args.payload).open("xb") as stream:
+                stream.write(payload)
+            result = {"payload_sha256": hashlib.sha256(payload).hexdigest()}
+        else:
+            with Path(args.signature).open("r", encoding="ascii") as stream:
+                signature = stream.read(4097)
+            result = ledger.attest(args.study_id, args.stage, _read(args.proof), signature)
         print(_json(result))
     finally:
         ledger.close()

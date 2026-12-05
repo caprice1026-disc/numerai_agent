@@ -99,10 +99,12 @@ def _validated(pack):
     return sorted(cases, key=lambda case: case["id"]), answers
 
 
-def register(ledger, selection, confirmation, context, model_holdout_sha256):
+def register(ledger, selection, confirmation, context, model_holdout_sha256, *, evaluation=None):
     methods, conditions = _bindings(context)
+    if evaluation is not None and context.get("meter_backend") != "openai":
+        raise ValueError("evaluation policy requires the authenticated metered selection backend")
     return ledger.register(_validated(selection)[0], _validated(confirmation)[0], [0],
-                           model_holdout_sha256, methods, conditions, BUDGET)
+                           model_holdout_sha256, methods, conditions, BUDGET, evaluation=evaluation)
 
 
 def _verify_preflight(codex, started, context):
@@ -296,6 +298,8 @@ def run(ledger, study_id, selection, context, directory):
     methods, conditions = _bindings(context)
     _check_meter_key(context)
     plan, _ = ledger._plan(study_id, "selection")
+    if "evaluation" in plan and context.get("meter_backend") != "openai":
+        raise ValueError("evaluation policy requires the authenticated metered selection backend")
     if (plan["methods"], plan["conditions"], plan["budget"], plan["suites"]["selection"]["suite"]["seeds"]) != (
             methods, conditions, BUDGET, [0]):
         raise ValueError("runner conditions differ from registration")
@@ -385,6 +389,7 @@ def main():
     register_args.add_argument("selection")
     register_args.add_argument("confirmation")
     register_args.add_argument("model_holdout_sha256")
+    register_args.add_argument("--evaluation")
     run_args = actions.add_parser("run")
     run_args.add_argument("study_id")
     run_args.add_argument("selection")
@@ -393,7 +398,9 @@ def main():
     context, selection = _read(args.context), _read(args.selection)
     with closing(SuiteLedger(args.database)) as ledger:
         if args.action == "register":
-            print(register(ledger, selection, _read(args.confirmation), context, args.model_holdout_sha256))
+            evaluation = _read(args.evaluation) if args.evaluation is not None else None
+            print(register(ledger, selection, _read(args.confirmation), context, args.model_holdout_sha256,
+                           evaluation=evaluation))
             return
         if context.get("meter_backend") == "fixture":
             parser.error("the fixture backend is available only to the local integration harness")
