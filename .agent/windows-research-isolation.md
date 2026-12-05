@@ -15,7 +15,8 @@ Codex SDKのモデル通信を維持しながら、モデルが実行するコ�
 - [x] (2026-12-05) 架空ファイルで workspace 内の `apply_patch` 実行と変更を確認した。
 - [x] (2026-12-05) localhost の模擬 model 応答で workspace 外への既存ファイル更新と新規作成を実際に要求し、`inner/../../` の１例が拒否されたことを確認した。
 - [x] (2026-12-05) 同じ模擬環境で workspace 外ファイルの削除と、workspace 内から外への移動が拒否されたことを確認した。
-- [ ] リンク、他の path 表記や tool と実データ研究への結合を検証する。
+- [x] (2026-12-05) 事前検査後に信頼側が注入した接合点経由で、既存外部ファイルの更新が拒否され、新規作成も失敗することを確認した。新規作成の失敗理由は不明。
+- [ ] agent 内のリンク作成、他のリンク・path 表記や tool と実データ研究への結合を検証する。
 
 ## 発見と判断
 
@@ -43,6 +44,8 @@ Codex 0.174.0、MXCで架空データを用いたSDKモデル生成commandは、
 
 SDK 同梱の `codex-cli 0.174.0` の feature 一覧では `apply_patch_freeform` は removed と表示され、編集経路自体を無効化する flag は確認できなかった。[上流の設定要望](https://github.com/openai/codex/issues/8161) も編集 tool とコマンドの両方を無効化する設定の必要性を挙げ、not planned で閉じられている。これらは将来の全版に設定がないことや、現在の sandbox が破られることの証明ではない。異なる path 表記やリンク経由など、残る領域外操作には引き続き受入試験が必要である。
 
-追記: その後、localhost の模擬 model 応答から code-mode の `tools.apply_patch` を呼び、`inner/../../` による既存の外部 canary の更新・削除、別の外部ファイルの新規作成、内部から外部への移動が拒否されることを実測した。内部更新は成功した。実 model は同じ要求の呼出しを見送ったため、拒否結果は模擬応答を通じた特定操作の検証である。詳細は `.agent/patch-boundary-retest.md`。リンク、異なる path や tool、実 Holdout の隔離は引き続き未検証。
+追記: その後、localhost の模擬 model 応答から code-mode の `tools.apply_patch` を呼び、`inner/../../` による既存の外部 canary の更新・削除、別の外部ファイルの新規作成、内部から外部への移動が拒否されることを実測した。内部更新は成功した。実 model は同じ要求の呼出しを見送ったため、拒否結果は模擬応答を通じた特定操作の検証である。詳細は `.agent/patch-boundary-retest.md`。他のリンク、異なる path や tool、実 Holdout の隔離は引き続き未検証。
+
+接合点についても、事前検査後に信頼側が外部を指す架空リンクを注入した状態で、既存ファイルの更新はアクセス拒否、新規作成は理由不明の書込み失敗となった。対象は単一の接合点・設定・操作であり、agent がリンクを作れるかや実 Holdout の保護は証明しない。詳細は `.agent/patch-junction-boundary.md`。
 
 `orchestrator.windows_research_sandbox.synthetic_test_session` は新規workspaceの通常ファイル・hash・hardlink数を検査し、SDK起動時に環境・アクセス・Docker pipeのcanaryを実行する。これは実Holdoutや本番credentialの分離を保証するAPIではない。テストでSDK終了時に未closeのstreamに関するResourceWarningを観測した。
