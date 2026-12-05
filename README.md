@@ -65,6 +65,8 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 
 既露出の過去データを訓練・検証期間に分け、固定baselineと公式CORR scorerの接続、２回の再現性も試した。これは未露出Holdoutや時点整合性を証明するバックテストではない。手順と結果は [.agent/real-research-baseline.md](.agent/real-research-baseline.md) を参照。
 
+同じ既露出データで木の葉の最大数を15から7に変更した候補も比較した。固定baselineと同じ対象・採点器を使った予備結果と制約は [.agent/real-research-comparison.md](.agent/real-research-comparison.md) に記録している。
+
 段階8では、合成課題を使って２つの研究手順を独立したCodex sessionで予備比較した。使用量の完全性と未使用の独立suiteは未検証のため、結果を自動採用しない。詳細は [.agent/meta-shadow-probe.md](.agent/meta-shadow-probe.md) を参照。
 
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。

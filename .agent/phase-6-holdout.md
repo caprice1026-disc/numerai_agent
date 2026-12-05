@@ -49,7 +49,7 @@
 
 ## 証拠
 
-候補構成要素のどれを変えてもhashが変わり、日付・label区間の重複、照会上限、同時claim、確定結果の変更を拒否した。jobのclaimは起動権を一度だけ返す。worker停止後はrunningのまま残す。固定policy hash、reviewの候補ID、coverage、日付別差分、平均と年別集計を検証して判定する。receipt hashはこれらの入力を正規化した内容から計算する。実ファイルhashの照合、reviewの発行主体、露出履歴の真偽、実thresholdの決定、保護領域との接続は未実装。
+候補構成要素のどれを変えてもhashが変わり、日付・label区間の重複、照会上限、同時claim、確定結果の変更を拒否した。jobのclaimは起動権を一度だけ返す。worker停止後はrunningのまま残す。固定policy hash、reviewの候補ID、coverage、日付別差分、平均と年別集計を検証して判定する。receipt hashはこれらの入力を正規化した内容から計算する。その後、候補とパッケージの実ファイル hash 照合と、合成・実候補の限定資料について新規 session の review 記録を追加した。昇格に十分な review、露出履歴の真偽、実 threshold の決定、保護領域との接続は未完成。
 
 登録済み露出とcohortの日付またはlabel区間が重なる場合は新規登録を拒否する。後日露出が記録された場合は既存cohortを無効化し、照会・判定と未送信の提出要求を止める。旧cohortに履歴snapshotの紐付けがない場合は照会を拒否し、別途監査した証拠のhashを `attest_legacy_cohort` で紐付けられる。台帳に記録されていない過去の露出を自動で発見するものではない。
 
