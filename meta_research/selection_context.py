@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from registry.store import _json
 
@@ -52,7 +52,7 @@ def instruction_sources_sha256(started):
     return _digest(sources)
 
 
-def initial_input_sha256(path, request, workspace, log_sha256):
+def initial_input_sha256(path, request, workspace, log_sha256, *, recorded_posix=False):
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != log_sha256:
         raise ValueError("session log changed while verifying the initial input")
@@ -61,8 +61,13 @@ def initial_input_sha256(path, request, workspace, log_sha256):
     if len(metadata) != 1 or not isinstance(metadata[0].get("base_instructions"), dict):
         raise ValueError("session log has no unique base instructions")
     cwd = metadata[0]["cwd"]
-    workspace = workspace.resolve(strict=True)
-    if Path(cwd).resolve(strict=True) != workspace:
+    if recorded_posix:
+        workspace = PurePosixPath(workspace)
+        same_workspace = workspace.is_absolute() and cwd == workspace.as_posix()
+    else:
+        workspace = workspace.resolve(strict=True)
+        same_workspace = Path(cwd).resolve(strict=True) == workspace
+    if not same_workspace:
         raise ValueError("session log is for a different workspace")
     messages = []
     requests = 0

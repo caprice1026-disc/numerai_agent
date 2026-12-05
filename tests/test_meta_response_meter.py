@@ -179,6 +179,25 @@ class MeterTests(unittest.TestCase):
         self.assertEqual(self.provider.counted, [])
         self.assertEqual(self.provider.sent, [])
         self.assertEqual(self.meter.send(request, slot=slot), self.provider.output)
+        with closing(Registry(self.path)) as registry:
+            result = registry.get_attempt(slot.id)["result"]
+            self.assertEqual(result["answer_sha256"], hashlib.sha256(_json({"result": 0}).encode()).hexdigest())
+
+    def test_completed_response_without_structured_answer_retains_usage_and_fails_slot(self):
+        request = dict(REQUEST, text={"format": {"type": "json_schema", "strict": True, "schema": SCHEMA}})
+        payload, _ = response_meter._payload(request, MODEL, 16)
+        slot = GenerationSlot("missing-answer", "Return zero.", SCHEMA, time.monotonic() + 5,
+                              template_sha256=wire_template_sha256(payload, "Return zero."))
+        self.provider.output = b"\n\n".join(line for line in self.provider.output.split(b"\n\n")
+                                             if b"response.output_item.done" not in line)
+        with self.assertRaisesRegex(ValueError, "unique structured answer"):
+            self.meter.send(request, slot=slot)
+        with closing(Registry(self.path)) as registry:
+            attempt = registry.get_attempt(slot.id)
+            self.assertEqual(attempt["status"], "failed")
+            self.assertIsNone(attempt["result"]["answer_sha256"])
+            self.assertEqual(attempt["result"]["total_tokens"], 44)
+            self.assertEqual(Budget(registry).remaining("arm"), {"llm_tokens": 0, "requests": 1})
 
     def test_slot_deadline_during_count_prevents_generation(self):
         request = dict(REQUEST, text={"format": {"type": "json_schema", "strict": True, "schema": SCHEMA}})

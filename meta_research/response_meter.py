@@ -114,8 +114,23 @@ def _payload(body, model, cap):
     return count_fields, min(requested_cap, cap)
 
 
-def _terminal_usage(data, model):
+def _answer_sha256(messages):
+    if len(messages) != 1 or messages[0].get("role") != "assistant" or messages[0].get("status") != "completed":
+        return None
+    content = messages[0].get("content")
+    if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+            or content[0].get("type") != "output_text" or not isinstance(content[0].get("text"), str)):
+        return None
+    try:
+        answer = json.loads(content[0]["text"])
+    except ValueError:
+        return None
+    return hashlib.sha256(_json(answer).encode("utf-8")).hexdigest() if isinstance(answer, dict) else None
+
+
+def _terminal_usage(data, model, *, bind_answer=False):
     terminal = []
+    messages = []
     decoded = None
     for event in data.replace(b"\r\n", b"\n").split(b"\n\n"):
         payload = b"\n".join(line[5:].lstrip(b" ") for line in event.split(b"\n") if line.startswith(b"data:"))
@@ -124,6 +139,10 @@ def _terminal_usage(data, model):
         decoded = json.loads(payload)
         if decoded.get("type") in ("response.completed", "response.incomplete", "response.failed", "error"):
             terminal.append(decoded)
+        if bind_answer and decoded.get("type") == "response.output_item.done":
+            item = decoded.get("item")
+            if isinstance(item, dict) and item.get("type") == "message":
+                messages.append(item)
     if (len(terminal) != 1 or terminal[0] is not decoded
             or decoded["type"] not in ("response.completed", "response.incomplete")):
         raise ValueError("generation lacks one terminal usage response")
@@ -136,7 +155,10 @@ def _terminal_usage(data, model):
     if (any(type(value) is not int or value < 0 for value in counts.values())
             or counts["total_tokens"] != counts["input_tokens"] + counts["output_tokens"]):
         raise ValueError("provider usage is inconsistent")
-    return {"response_id": response_id, "status": response["status"], **counts}
+    evidence = {"response_id": response_id, "status": response["status"], **counts}
+    if bind_answer:
+        evidence["answer_sha256"] = _answer_sha256(messages)
+    return evidence
 
 
 class OpenAIResponses:
@@ -221,11 +243,12 @@ class ResponseMeter:
             if not registry.start_attempt(request_id, dispatch_key):
                 raise RuntimeError("generation already started")
             commitment = {"input_count": tokens, "output_limit": limit, "request_sha256": fingerprint}
+            bind_answer = slot is not None and slot.template_sha256 is not None
             try:
                 if slot is not None:
                     slot.require_time()
                 data = self.upstream.generate(outbound, request_id)
-                evidence = _terminal_usage(data, self.model)
+                evidence = _terminal_usage(data, self.model, bind_answer=bind_answer)
             except Exception:
                 registry.finish_attempt(request_id, "interrupted", {**commitment, "usage_complete": False})
                 raise
@@ -240,6 +263,9 @@ class ResponseMeter:
             if evidence["input_tokens"] != tokens or evidence["output_tokens"] > limit:
                 registry.finish_attempt(request_id, "failed", evidence)
                 raise ValueError("provider usage differs from its admitted bound")
+            if bind_answer and evidence["status"] == "completed" and evidence["answer_sha256"] is None:
+                registry.finish_attempt(request_id, "failed", evidence)
+                raise ValueError("provider completion lacks a unique structured answer")
             if slot is not None and time.monotonic() >= slot.deadline:
                 registry.finish_attempt(request_id, "interrupted", evidence)
                 raise BudgetRefused("terminal response arrived after the trial deadline")

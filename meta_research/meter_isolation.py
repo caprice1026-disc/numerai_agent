@@ -32,6 +32,8 @@ from registry.store import Registry, _json
 PROMPT = 'Return {"result":0} for this isolated synthetic transport check.'
 SDK_VERSION = "0.174.0"
 FRAME_LIMIT = 6 * 1024 * 1024
+TRANSCRIPT_LIMIT = 4 * 1024 * 1024
+ISOLATED_WORKSPACE = "/tmp/numerai-sdk-proof"
 ISOLATED_CONFIG = RESTRICTED_CONFIG + ("features.shell_tool=false", "features.skill_search=false",
                                       "features.memories=false", "features.hooks=false", "project_doc_max_bytes=0")
 SOURCES = ("meta_research/meter_isolation.py", "meta_research/response_meter.py", "orchestrator/container_runner.py",
@@ -76,15 +78,17 @@ def container_main(model):
             "OPENAI_API_KEY", "NUMERAI_META_OPENAI_API_KEY")):
         raise ValueError("unexpected network, user or credentials inside SDK container")
     setup = _decode(sys.stdin.buffer.readline(FRAME_LIMIT + 1))
-    if set(setup) != {"prompt", "schema", "effort", "instruction_sources_sha256"}:
+    if (set(setup) != {"prompt", "schema", "effort", "instruction_sources_sha256", "retain_transcript"}
+            or type(setup["retain_transcript"]) is not bool):
         raise ValueError("invalid isolated SDK setup")
     prompt, schema, effort = setup["prompt"], setup["schema"], setup["effort"]
     context = {"model": model, "provider": LOCAL_PROVIDER, "cli_version": SDK_VERSION, "effort": effort}
-    workspace = Path("/tmp/numerai-sdk-proof")
+    workspace = Path(ISOLATED_WORKSPACE)
     workspace.mkdir()
     home = workspace / "home"
     home.mkdir()
     relay = _Relay()
+    transcript = None
     with metered_endpoint(relay) as url:
         options = provider_overrides(ISOLATED_CONFIG, model, url)
         with Codex(CodexConfig(cwd=str(workspace), config_overrides=options, env=provider_environment(home))) as codex:
@@ -124,7 +128,16 @@ def container_main(model):
                              sdk_usage=sdk_usage, usage=usage, context=observed, item_types=types,
                              identity=verify_thread_identity(codex, thread.id, None, None),
                              initial_input_sha256=initial_input_sha256(log, prompt, workspace, log_hash))
-    _send(sys.stdout.buffer, {"kind": "result", "proof": proof})
+                if setup["retain_transcript"]:
+                    with log.open("rb") as stream:
+                        raw = stream.read(TRANSCRIPT_LIMIT + 1)
+                    if not 0 < len(raw) <= TRANSCRIPT_LIMIT or hashlib.sha256(raw).hexdigest() != log_hash:
+                        raise ValueError("isolated transcript is oversized or differs from the verified log")
+                    transcript = base64.b64encode(raw).decode("ascii")
+    response = {"kind": "result", "proof": proof}
+    if transcript is not None:
+        response["transcript"] = transcript
+    _send(sys.stdout.buffer, response)
 
 
 def _read_output(stream, queue):
@@ -153,6 +166,45 @@ def _verify_container(info, image, source_sha256):
         raise ValueError("effective Docker configuration differs from the approved boundary")
 
 
+def _boundary_config(info):
+    """Keep only the inspected fields needed to replay the boundary checks."""
+    host, config = info["HostConfig"], info["Config"]
+    host_fields = ("NetworkMode", "PortBindings", "PublishAllPorts", "Privileged", "ReadonlyRootfs",
+                   "CapAdd", "CapDrop", "PidsLimit", "Memory", "NanoCpus")
+    return {
+        "Image": info["Image"],
+        "HostConfig": {**{name: host[name] for name in host_fields},
+                       "LogConfig": {"Type": host["LogConfig"]["Type"]},
+                       "Tmpfs": dict.fromkeys(host["Tmpfs"]),
+                       "SecurityOpt": [flag for flag in host["SecurityOpt"] if flag == "no-new-privileges"]},
+        "Config": {**{name: config[name] for name in ("User", "Tty", "OpenStdin")},
+                   "Labels": {"numerai.isolated_sources": config["Labels"]["numerai.isolated_sources"]}},
+        "Mounts": [{name: mount[name] for name in ("Type", "Destination", "RW")} for mount in info["Mounts"]],
+    }
+
+
+def verify_boundary_record(record, image, source_sha256):
+    """Verify the archived Docker configuration and observed clean exit."""
+    if not isinstance(record, dict) or set(record) != {"config", "state"}:
+        raise ValueError("invalid Docker boundary record")
+    config, state = record["config"], record["state"]
+    if (not isinstance(state, dict) or set(state) != {"Status", "ExitCode"}
+            or state["Status"] != "exited" or type(state["ExitCode"]) is not int or state["ExitCode"] != 0):
+        raise ValueError("Docker boundary record lacks a clean exit")
+    try:
+        if _json(config) != _json(_boundary_config(config)):
+            raise ValueError("Docker boundary record contains unrecognized configuration fields")
+        host, settings = config["HostConfig"], config["Config"]
+        if (any(type(host[name]) is not bool for name in ("PublishAllPorts", "Privileged", "ReadonlyRootfs"))
+                or any(type(settings[name]) is not bool for name in ("Tty", "OpenStdin"))
+                or any(type(mount["RW"]) is not bool for mount in config["Mounts"])
+                or host["PortBindings"] not in (None, {}) or host["CapAdd"] not in (None, [])):
+            raise ValueError("Docker boundary record has invalid configuration values")
+        _verify_container(config, image, source_sha256)
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError("Docker boundary record has invalid configuration shape") from exc
+
+
 def _stop(job):
     _docker("stop", "--time", "0", job, timeout=15, check=False)
 
@@ -168,7 +220,20 @@ def _remove(job):
     return state
 
 
-def isolated_observe(job, slot, model, *, meter=None, output_limit=16, effort="low", instruction_sources=None):
+def _save_transcript(path, encoded, expected_sha256):
+    if not isinstance(encoded, str) or len(encoded) > 4 * ((TRANSCRIPT_LIMIT + 2) // 3):
+        raise ValueError("isolated transcript exceeds the transport limit")
+    raw = base64.b64decode(encoded, validate=True)
+    if not 0 < len(raw) <= TRANSCRIPT_LIMIT or hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError("isolated transcript does not match the observed log")
+    with Path(path).open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def isolated_observe(job, slot, model, *, meter=None, output_limit=16, effort="low", instruction_sources=None,
+                     transcript_path=None):
     deadline = slot.deadline
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -184,7 +249,8 @@ def isolated_observe(job, slot, model, *, meter=None, output_limit=16, effort="l
         reader = Thread(target=_read_output, args=(attached.stdout, frames), daemon=True)
         reader.start()
         _send(attached.stdin, {"prompt": slot.prompt, "schema": slot.schema, "effort": effort,
-                              "instruction_sources_sha256": instruction_sources})
+                              "instruction_sources_sha256": instruction_sources,
+                              "retain_transcript": transcript_path is not None})
         request = _decode(frames.get(timeout=max(0, deadline - time.monotonic())))
         if set(request) != {"kind", "body"} or request["kind"] != "request":
             raise ValueError("the container did not send the fixed generation request")
@@ -207,19 +273,24 @@ def isolated_observe(job, slot, model, *, meter=None, output_limit=16, effort="l
             raise TimeoutError("isolated SDK deadline elapsed")
         _send(attached.stdin, reply)
         result = _decode(frames.get(timeout=max(0, deadline - time.monotonic())))
-        if set(result) != {"kind", "proof"} or result["kind"] != "result":
+        admitted = reply["kind"] == "response"
+        fields = {"kind", "proof"}
+        if admitted and transcript_path is not None:
+            fields.add("transcript")
+        if set(result) != fields or result["kind"] != "result":
             raise ValueError("the container did not return the isolated proof")
         if frames.get(timeout=max(0, deadline - time.monotonic())) != b"":
             raise ValueError("the container emitted an unexpected extra frame")
         if attached.wait(timeout=max(0, deadline - time.monotonic())) != 0 or time.monotonic() >= deadline:
             raise RuntimeError("isolated SDK did not exit within its deadline")
         proof = result["proof"]
-        admitted = reply["kind"] == "response"
         expected = "observed" if admitted else "refused"
         if (proof["status"] != expected or proof["interfaces"] != ["lo"] or proof["sdk_version"] != SDK_VERSION
                 or proof["configured_context"] != {"model": model, "provider": LOCAL_PROVIDER,
                                                     "cli_version": SDK_VERSION, "effort": effort}):
             raise ValueError("container proof differs from the authorized trial")
+        if "transcript" in result:
+            _save_transcript(transcript_path, result["transcript"], proof["context"]["log_sha256"])
         return wire_sha256, template_sha256, proof, admitted
     except (Empty, subprocess.TimeoutExpired) as exc:
         raise TimeoutError("isolated SDK did not finish in time") from exc
@@ -279,7 +350,9 @@ def isolated_container(directory, image, model, deadline):
         raise
     state = {}
     try:
-        _verify_container(_inspect(job), image, source_sha256)
+        inspected = _inspect(job)
+        _verify_container(inspected, image, source_sha256)
+        state["config"] = _boundary_config(inspected)
         yield job, manifest, state
     finally:
         state.update(_remove(job))

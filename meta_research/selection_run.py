@@ -15,6 +15,7 @@ from openai_codex.generated.v2_all import ThreadStartParams
 
 from meta_research.exploratory import SCHEMA, _write
 from meta_research.meter_isolation import ISOLATED_CONFIG, SDK_VERSION, SOURCES, isolated_container, isolated_observe
+from meta_research.meter_isolation import verify_boundary_record
 from meta_research.real_case_shadow import METHODS as SHADOW_METHODS, NATIVE_LIMIT
 from meta_research.response_meter import GenerationSlot, LOCAL_PROVIDER, OpenAIResponses, ResponseMeter, metered_endpoint
 from meta_research.response_meter import provider_environment, provider_overrides
@@ -220,6 +221,8 @@ def _provider_receipt(path, arm, slot, entry):
     if (response_hash != entry["usage"]["response_ids_sha256"]
             or any(sdk[field] != usage[field] for field in ("input_tokens", "output_tokens", "total_tokens"))):
         raise ValueError("provider response ID or usage disagrees with the SDK")
+    if "wire_template_sha256" in entry and usage.get("answer_sha256") != _digest(entry["answer"]):
+        raise ValueError("provider and SDK reported different answers")
     return {"id": slot, **usage}
 
 
@@ -232,7 +235,8 @@ def _isolated_worker(entry, job, slot, meter):
     context = job["context"]
     _, template, proof, admitted = isolated_observe(
         job["container_id"], slot, context["model"], meter=meter, output_limit=METER_OUTPUT_LIMIT,
-        effort=context["effort"], instruction_sources=context.get("instruction_sources_sha256"))
+        effort=context["effort"], instruction_sources=context.get("instruction_sources_sha256"),
+        transcript_path=Path(job["workspace"]) / "session.jsonl" if meter is not None else None)
     entry["wire_template_sha256"] = template
     if meter is None:
         entry["status"] = "captured"
@@ -311,6 +315,15 @@ def _bounded_observe(entry, case, context, workspace, checkpoint, limit, deadlin
         if state["Status"] != "exited" or state["ExitCode"] != 0:
             raise ValueError("isolated trial did not exit cleanly")
         entry.update(container_exit_confirmed=True, isolation_image=image, isolated_sources_sha256=sources_hash)
+        if entry["status"] == "observed":
+            boundary = {"config": state["config"], "state": {name: state[name] for name in ("Status", "ExitCode")}}
+            verify_boundary_record(boundary, image, sources_hash)
+            content = (_json(boundary) + "\n").encode("utf-8")
+            with (workspace / "boundary.json").open("xb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            entry["boundary_sha256"] = hashlib.sha256(content).hexdigest()
 
 
 def snapshot_context(context_file, directory):

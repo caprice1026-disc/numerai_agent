@@ -43,10 +43,21 @@ def _exposure_keys(commitments):
     return {(kind, case[kind]) for case in commitments.values() for kind in ("input_sha256", "source_sha256")}
 
 
+def _reservation(plan, entry):
+    suite = entry["suite"]
+    return {"suite": suite, "conditions": {**plan["conditions"], "suite": shadow.suite_hash(suite),
+                                         "data": suite["data_sha256"]},
+            "methods": plan["methods"], "budget": plan["budget"]}
+
+
 class SuiteLedger:
     """この SQLite を正本として、同じ課題と資料の再利用を拒否する。"""
 
-    def __init__(self, path):
+    def __init__(self, path, *, read_only=False):
+        if read_only:
+            database = Path(path).resolve(strict=True).as_uri() + "?mode=ro"
+            self.connection = sqlite3.connect(database, uri=True, isolation_level=None, timeout=30)
+            return
         self.connection = sqlite3.connect(path, isolation_level=None, timeout=30)
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript("""
@@ -173,10 +184,7 @@ class SuiteLedger:
             if "evaluation" in plan:
                 self.connection.execute("INSERT INTO stage_attestations VALUES (?, ?, ?, NULL)",
                                         (study_id, stage, secrets.token_hex(32)))
-            suite = entry["suite"]
-            return {"suite": suite, "conditions": {**plan["conditions"], "suite": shadow.suite_hash(suite),
-                                                   "data": suite["data_sha256"]},
-                    "methods": plan["methods"], "budget": plan["budget"]}
+            return _reservation(plan, entry)
 
     def finish(self, study_id, stage, control, candidate):
         with self._write():
