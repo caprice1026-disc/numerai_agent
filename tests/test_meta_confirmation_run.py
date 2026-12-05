@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from meta_research import response_meter, selection_run as selection
+from meta_research.evaluation_summary import summarize_evaluation
 from meta_research.evaluator_attestation import NAMESPACE
 from meta_research.evaluator_review import prepare_evaluation, record_evaluation
 from meta_research.selection_audit import audit_selection
@@ -206,6 +207,16 @@ class ConfirmationRunTests(unittest.TestCase):
             confirmation_signature = sign(key, prepared_confirmation["message"])
             self.assert_records_evaluation(ledger, confirmed_args, confirmed_inputs, prepared_confirmation,
                                            confirmation_signature)
+
+        before_summary = suite_path.read_bytes()
+        summary = summarize_evaluation(suite_path, study)
+        self.assertEqual(summary["status"], "verified")
+        self.assertIs(summary["eligible"], False)
+        for stage, evaluation in (("selection", prepared), ("confirmation", prepared_confirmation)):
+            self.assertEqual(summary[stage]["candidate_gain"], 2)
+            for arm in ("control", "candidate"):
+                self.assertEqual(summary[stage][arm], evaluation["comparison"][arm])
+        self.assertEqual(suite_path.read_bytes(), before_summary)
 
     def assert_rejects_wrong_usage(self, ledger, args, inputs, signature):
         usage = json.loads(inputs["usage"].read_bytes())

@@ -1,6 +1,6 @@
 # Meta-Research：研究方法の自己改善
 
-状態：合成課題と既露出の実研究記録で予備比較を実施済み。模擬応答を使い、固定比較の選択、署名後の確認、採点と観測使用量の再照合を検証した。本番課題での正式比較は未実施で、手順の自動採用は未実装。[確認ランナー](../.agent/meta-confirmation-run.md)
+状態：合成課題と既露出の実研究記録で予備比較を実施済み。模擬応答を使い、固定比較の選択、署名後の確認、採点と観測使用量の再照合を検証した。評価者は署名済みの両結果を並べて検査できる。本番課題での正式比較は未実施で、手順の自動採用は未実装。[選択と確認の集計](../.agent/meta-evaluation-summary.md)
 
 関連：[構成](architecture.md)・[研究ループ](research-loop.md)・[Registryと記憶](registry-and-memory.md)・[実装計画](implementation-plan.md)
 
