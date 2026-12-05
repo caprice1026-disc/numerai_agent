@@ -1,28 +1,31 @@
 """台帳に登録済みの選択課題で回答と使用量の観測下限を記録する。"""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
 from openai_codex import Codex, CodexConfig, Thread
 from openai_codex.generated.v2_all import ThreadStartParams
 
-from meta_research.exploratory import SCHEMA, _write, read_context
+from meta_research.exploratory import SCHEMA, _write
+from meta_research.meter_isolation import ISOLATED_CONFIG, SDK_VERSION, SOURCES, isolated_container, isolated_observe
 from meta_research.real_case_shadow import METHODS as SHADOW_METHODS, NATIVE_LIMIT
 from meta_research.response_meter import GenerationSlot, LOCAL_PROVIDER, OpenAIResponses, ResponseMeter, metered_endpoint
 from meta_research.response_meter import provider_environment, provider_overrides
-from meta_research.selection_context import initial_input_sha256, instruction_sources_sha256
+from meta_research.selection_context import initial_input_sha256, instruction_sources_sha256, read_context
+from meta_research.selection_context import verify_preflight as _verify_preflight
 from meta_research.shadow import _hash
 from meta_research.suite_ledger import SuiteLedger, _digest, _read
 from orchestrator.agent_toy import _response
 from orchestrator.budget import Budget
-from orchestrator.candidate_review import _log_path, _verify_log
-from orchestrator.sdk_probe import RESTRICTED_CONFIG, run_turn, verify_mcp_scope, verify_thread_identity
+from orchestrator.sdk_probe import run_turn, verify_mcp_scope, verify_thread_identity
+from orchestrator.session_log import _log_path, _verify_log
 from orchestrator.thread_usage import collect_tree
 from orchestrator.windows_research_sandbox import _verify_native_budget
 from orchestrator.worker_deadline import run_deadlined
@@ -32,10 +35,10 @@ from registry.store import Registry, _json
 METHODS = {"control": SHADOW_METHODS["control"], "candidate": SHADOW_METHODS["structured"]}
 INSTRUCTIONS = ("This is a synthetic research-procedure exercise. Use only the supplied case, "
                 "with no tools, files, network, or subagents. Return only the requested JSON.")
-CONFIG = RESTRICTED_CONFIG + ("features.shell_tool=false", "features.skill_search=false",
-                              "features.memories=false", "features.hooks=false", "project_doc_max_bytes=0")
+CONFIG = ISOLATED_CONFIG
 CONTEXT_FIELDS = {"model", "effort", "provider", "cli_version"}
 INPUT_FIELDS = {"instruction_sources_sha256", "initial_input_sha256"}
+ISOLATION_FIELDS = {"wire_template_sha256", "isolated_sources_sha256"}
 METER_OUTPUT_LIMIT = 2048
 BUDGET = {"llm_tokens": 60000, "wall_seconds": 180, "max_trials": 2}
 TURN_SECONDS = 60
@@ -56,6 +59,17 @@ def _check_context(context, fields):
         fields = fields | {"meter_backend"}
         if context.get("meter_backend") not in {"openai", "fixture"}:
             raise ValueError("metered context requires a fixed backend")
+        if "isolation_image" in context:
+            image = context["isolation_image"]
+            if not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+                raise ValueError("isolated context requires a fixed image ID")
+            if context.get("cli_version") != SDK_VERSION:
+                raise ValueError("isolated context requires the pinned SDK version")
+            fields = fields | {"isolation_image"}
+            if INPUT_FIELDS <= fields:
+                fields = fields | ISOLATION_FIELDS
+                if not all(_hash(context.get(field)) for field in ISOLATION_FIELDS):
+                    raise ValueError("isolated context requires frozen source and provider input digests")
     if not isinstance(context, dict) or set(context) != fields or not all(
             isinstance(value, str) and value for value in context.values()):
         raise ValueError("registered context has missing or invalid fields")
@@ -68,20 +82,28 @@ def _bindings(context):
     methods = {name: _digest({"instructions": INSTRUCTIONS, "method": text, "schema": SCHEMA})
                for name, text in METHODS.items()}
     root = Path(__file__).resolve().parents[1]
-    implementation = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in (
+    files = (
         "meta_research/selection_run.py", "meta_research/selection_context.py", "meta_research/response_meter.py",
-        "orchestrator/worker_deadline.py")}
+        "orchestrator/session_log.py", "orchestrator/worker_deadline.py")
+    if context.get("isolation_image"):
+        files = (*files, *SOURCES)
+    implementation = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}
     environment = {"config": CONFIG, **{key: context[key] for key in INPUT_FIELDS}}
     if context.get("provider") == LOCAL_PROVIDER:
         environment.update(meter_backend=context["meter_backend"], output_limit=METER_OUTPUT_LIMIT,
                            provider=provider_overrides(CONFIG, context["model"], "http://127.0.0.1:0/v1"))
+    if context.get("isolation_image"):
+        if _digest({name: implementation[name] for name in SOURCES}) != context["isolated_sources_sha256"]:
+            raise ValueError("isolated SDK sources changed after the snapshot")
+        environment.update(isolation_image=context["isolation_image"], **{key: context[key] for key in ISOLATION_FIELDS})
     conditions = {"model": _digest("synthetic decision exercise; no trained model"),
                   "llm": _digest({key: context[key] for key in CONTEXT_FIELDS}),
                   "memory": _digest("no research memory supplied"), "skills": _digest("no skills supplied"),
                   "environment": _digest(environment),
                   "scorer": _digest("exact choice v1"),
                   "operations": _digest({"implementation": implementation,
-                                         "native_limit": NATIVE_LIMIT, "local_seconds": TURN_SECONDS,
+                                         "native_limit": None if context.get("isolation_image") else NATIVE_LIMIT,
+                                         "local_seconds": TURN_SECONDS,
                                          "interrupt_margin": INTERRUPT_MARGIN})}
     return methods, conditions
 
@@ -101,20 +123,15 @@ def _validated(pack):
 
 def register(ledger, selection, confirmation, context, model_holdout_sha256, *, evaluation=None):
     methods, conditions = _bindings(context)
-    if evaluation is not None and context.get("meter_backend") != "openai":
-        raise ValueError("evaluation policy requires the authenticated metered selection backend")
+    if evaluation is not None:
+        _check_evaluation_backend(context)
     return ledger.register(_validated(selection)[0], _validated(confirmation)[0], [0],
                            model_holdout_sha256, methods, conditions, BUDGET, evaluation=evaluation)
 
 
-def _verify_preflight(codex, started, context):
-    observed = {"model": started.model, "provider": started.model_provider, "cli_version": started.thread.cli_version,
-                "effort": started.reasoning_effort.value if started.reasoning_effort is not None else None}
-    server = codex.metadata.serverInfo
-    reported_version = (server.version or "").split(maxsplit=1) if server is not None else []
-    if started.thread.turns or observed != context or reported_version[:1] != [context["cli_version"]]:
-        raise ValueError("preflight model context differs from registration")
-    return observed
+def _check_evaluation_backend(context):
+    if context.get("meter_backend") != "openai" or not context.get("isolation_image"):
+        raise ValueError("evaluation policy requires authenticated metering in an isolated container")
 
 
 def _request(case, method):
@@ -211,6 +228,25 @@ def _response_meter(path, arm, context, upstream=None):
                          request_budget=BUDGET["max_trials"], output_limit=METER_OUTPUT_LIMIT, upstream=upstream)
 
 
+def _isolated_worker(entry, job, slot, meter):
+    context = job["context"]
+    _, template, proof, admitted = isolated_observe(
+        job["container_id"], slot, context["model"], meter=meter, output_limit=METER_OUTPUT_LIMIT,
+        effort=context["effort"], instruction_sources=context.get("instruction_sources_sha256"))
+    entry["wire_template_sha256"] = template
+    if meter is None:
+        entry["status"] = "captured"
+        return
+    if not admitted:
+        raise ValueError("host refused isolated generation")
+    entry.update(proof, request_sha256=_digest({"prompt": slot.prompt, "schema": SCHEMA}))
+    answer = entry["answer"]
+    if not isinstance(answer, dict) or set(answer) != {"choice"} or answer["choice"] not in SCHEMA["properties"]["choice"]["enum"]:
+        raise ValueError("isolated SDK returned an invalid choice")
+    if not job["snapshot"] and any(entry[key] != context[key] for key in INPUT_FIELDS):
+        raise ValueError("recorded isolated input differs from registration")
+
+
 def _worker(request_file, *, fixture_upstream=None):
     job = _read(request_file)
     output = Path(job["checkpoint"])
@@ -220,6 +256,10 @@ def _worker(request_file, *, fixture_upstream=None):
         arguments = (entry, job["case"], context, Path(job["workspace"]), output, job["native_limit"], deadline)
         metering = job["metering"]
         if context["provider"] == LOCAL_PROVIDER:
+            prompt = _request(job["case"], entry["method"])
+            if job["capture"]:
+                _isolated_worker(entry, job, GenerationSlot("capture", prompt, SCHEMA, deadline), None)
+                return
             backend = context["meter_backend"]
             if backend == "fixture" and fixture_upstream is not None:
                 upstream = fixture_upstream
@@ -229,9 +269,13 @@ def _worker(request_file, *, fixture_upstream=None):
                 raise ValueError("meter backend differs from registration")
             path, arm = metering["path"], metering["arm"]
             meter = _response_meter(path, arm, context, upstream)
-            slot = GenerationSlot(metering["slot"], _request(job["case"], entry["method"]), SCHEMA, deadline)
-            with metered_endpoint(meter, slot=slot) as url:
-                _observe(*arguments, snapshot=job["snapshot"], meter_url=url)
+            slot = GenerationSlot(metering["slot"], prompt, SCHEMA, deadline,
+                                  template_sha256=context.get("wire_template_sha256"))
+            if job["container_id"] is not None:
+                _isolated_worker(entry, job, slot, meter)
+            else:
+                with metered_endpoint(meter, slot=slot) as url:
+                    _observe(*arguments, snapshot=job["snapshot"], meter_url=url)
             entry["provider_usage"] = _provider_receipt(path, arm, slot.id, entry)
         else:
             _observe(*arguments, snapshot=job["snapshot"])
@@ -242,20 +286,31 @@ def _worker(request_file, *, fixture_upstream=None):
         _write(output, entry)
 
 
-def _bounded_observe(entry, case, context, workspace, checkpoint, limit, deadline, *, snapshot=False, metering=None):
+def _bounded_observe(entry, case, context, workspace, checkpoint, limit, deadline, *, snapshot=False, metering=None,
+                     capture=False):
     request = checkpoint.with_name(checkpoint.stem + "-request.json")
-    _write(request, {"case": case, "context": context, "method": entry["method"], "workspace": str(workspace),
-                     "checkpoint": str(checkpoint), "native_limit": limit, "deadline": deadline, "snapshot": snapshot,
-                     "metering": metering})
+    image = context.get("isolation_image")
+    container = isolated_container(workspace, image, context["model"], deadline) if image else nullcontext((None, None, None))
     try:
-        # On Windows a venv's redirector can spawn a process before it enters the Job.
-        run_deadlined([sys._base_executable, "-S", "-c", WORKER, sys.executable, str(request)], deadline)
-        if not checkpoint.is_file():
-            raise RuntimeError("trial worker did not save an observation")
+        with container as (job, manifest, state):
+            sources_hash = _digest(manifest) if image else None
+            if context.get("isolated_sources_sha256", sources_hash) != sources_hash:
+                raise ValueError("staged SDK sources differ from registration")
+            _write(request, {"case": case, "context": context, "method": entry["method"], "workspace": str(workspace),
+                             "checkpoint": str(checkpoint), "native_limit": limit, "deadline": deadline, "snapshot": snapshot,
+                             "metering": metering, "container_id": job, "capture": capture})
+            # On Windows a venv's redirector can spawn a process before it enters the Job.
+            run_deadlined([sys._base_executable, "-S", "-c", WORKER, sys.executable, str(request)], deadline)
+            if not checkpoint.is_file():
+                raise RuntimeError("trial worker did not save an observation")
     finally:
         request.unlink(missing_ok=True)
         if checkpoint.is_file():
             entry.update(_read(checkpoint))
+    if image:
+        if state["Status"] != "exited" or state["ExitCode"] != 0:
+            raise ValueError("isolated trial did not exit cleanly")
+        entry.update(container_exit_confirmed=True, isolation_image=image, isolated_sources_sha256=sources_hash)
 
 
 def snapshot_context(context_file, directory):
@@ -271,11 +326,20 @@ def snapshot_context(context_file, directory):
     _write(output, report)
     try:
         case = {"input": {"question": "For this setup check, return choice A."}}
+        if context.get("isolation_image"):
+            captured = {"method": "control", "status": "starting"}
+            report["capture"] = captured
+            _bounded_observe(captured, case, context, directory / "capture", directory / "capture.json",
+                             None, time.monotonic() + TURN_SECONDS, snapshot=True, capture=True)
+            if captured["status"] != "captured":
+                raise ValueError("provider input template capture failed")
+            context.update({key: captured[key] for key in ISOLATION_FIELDS})
         metering = None
         if context["provider"] == LOCAL_PROVIDER:
             metering = {"path": str(directory / "provider.sqlite"), "arm": "snapshot", "slot": _digest("snapshot")}
         _bounded_observe(entry, case, context, directory / "workspace", directory / "checkpoint.json",
-                         NATIVE_LIMIT, time.monotonic() + TURN_SECONDS, snapshot=True, metering=metering)
+                         None if context.get("isolation_image") else NATIVE_LIMIT,
+                         time.monotonic() + TURN_SECONDS, snapshot=True, metering=metering)
         if entry["status"] != "observed" or entry["answer"]["choice"] != "A":
             raise ValueError("starting-context snapshot did not answer the setup check")
         registered = {**context, **{key: entry[key] for key in INPUT_FIELDS}}
@@ -298,8 +362,8 @@ def run(ledger, study_id, selection, context, directory):
     methods, conditions = _bindings(context)
     _check_meter_key(context)
     plan, _ = ledger._plan(study_id, "selection")
-    if "evaluation" in plan and context.get("meter_backend") != "openai":
-        raise ValueError("evaluation policy requires the authenticated metered selection backend")
+    if "evaluation" in plan:
+        _check_evaluation_backend(context)
     if (plan["methods"], plan["conditions"], plan["budget"], plan["suites"]["selection"]["suite"]["seeds"]) != (
             methods, conditions, BUDGET, [0]):
         raise ValueError("runner conditions differ from registration")
@@ -337,7 +401,9 @@ def run(ledger, study_id, selection, context, directory):
                 break
             checkpoint = checkpoints / f"{index}.json"
             started = time.monotonic()
-            entry.update(status="starting", native_limit=limit, checkpoint=checkpoint.relative_to(directory).as_posix())
+            entry.update(status="starting", checkpoint=checkpoint.relative_to(directory).as_posix())
+            if not context.get("isolation_image"):
+                entry["native_limit"] = limit
             options = {}
             if arms:
                 arm = arms[entry["method"]]
@@ -385,6 +451,8 @@ def main():
     parser.add_argument("database")
     parser.add_argument("context")
     actions = parser.add_subparsers(dest="action", required=True)
+    snapshot_args = actions.add_parser("snapshot")
+    snapshot_args.add_argument("directory")
     register_args = actions.add_parser("register")
     register_args.add_argument("selection")
     register_args.add_argument("confirmation")
@@ -395,15 +463,20 @@ def main():
     run_args.add_argument("selection")
     run_args.add_argument("directory")
     args = parser.parse_args()
-    context, selection = _read(args.context), _read(args.selection)
+    context = _read(args.context)
+    if args.action != "register" and context.get("meter_backend") == "fixture":
+        parser.error("the fixture backend is available only to the local integration harness")
+    if args.action == "snapshot":
+        snapshot_context(args.context, args.directory)
+        print(str(Path(args.directory).resolve() / "context.json"))
+        return
+    selection = _read(args.selection)
     with closing(SuiteLedger(args.database)) as ledger:
         if args.action == "register":
             evaluation = _read(args.evaluation) if args.evaluation is not None else None
             print(register(ledger, selection, _read(args.confirmation), context, args.model_holdout_sha256,
                            evaluation=evaluation))
             return
-        if context.get("meter_backend") == "fixture":
-            parser.error("the fixture backend is available only to the local integration harness")
         report = run(ledger, args.study_id, selection, context, args.directory)
     print(_json({"status": report["status"], "totals": report["totals"]}))
     if report["status"] != "observed":

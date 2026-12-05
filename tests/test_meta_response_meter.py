@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from meta_research import response_meter
-from meta_research.response_meter import BudgetRefused, GenerationSlot, ResponseMeter
+from meta_research.response_meter import BudgetRefused, GenerationSlot, ResponseMeter, wire_template_sha256
 from orchestrator.budget import Budget
 from orchestrator.sdk_probe import SCHEMA
 from registry.store import Registry, _json
@@ -147,6 +147,38 @@ class MeterTests(unittest.TestCase):
         with self.assertRaisesRegex(BudgetRefused, "already consumed"):
             self.meter.send(dict(REQUEST, text=schema), slot=slot)
         self.assertEqual(len(self.provider.sent), 1)
+
+    def test_wire_template_replaces_exactly_one_user_text_without_mutating_payload(self):
+        user = REQUEST["input"][0]
+        developer = dict(user, role="developer")
+        payload, _ = response_meter._payload(dict(REQUEST, input=[developer, user]), MODEL, 16)
+        original = _json(payload)
+        sentinel = dict(user, content=[{"type": "input_text", "text": None}])
+        expected = dict(payload, input=[developer, sentinel])
+        self.assertEqual(wire_template_sha256(payload, "Return zero."), hashlib.sha256(_json(expected).encode()).hexdigest())
+        self.assertEqual(_json(payload), original)
+        with self.assertRaisesRegex(BudgetRefused, "exactly one"):
+            wire_template_sha256(payload, "Missing prompt.")
+        with self.assertRaisesRegex(BudgetRefused, "exactly one"):
+            wire_template_sha256(dict(payload, input=[user, developer, user]), "Return zero.")
+
+    def test_slot_checks_frozen_template_before_counting(self):
+        schema = {"format": {"type": "json_schema", "strict": True, "schema": SCHEMA}}
+        developer = {"type": "message", "role": "developer",
+                     "content": [{"type": "input_text", "text": "Follow the rubric."}]}
+        capture = dict(REQUEST, text=schema, input=[developer, *REQUEST["input"]], instructions="Fixed instructions.")
+        payload, _ = response_meter._payload(capture, MODEL, 16)
+        prompt = "Return one."
+        user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}
+        request = dict(capture, input=[developer, user])
+        slot = GenerationSlot("template-slot", prompt, SCHEMA, time.monotonic() + 5,
+                              template_sha256=wire_template_sha256(payload, "Return zero."))
+        for changed in (dict(request, instructions="Changed instructions."), dict(request, input=[user, developer])):
+            with self.assertRaisesRegex(BudgetRefused, "provider input template"):
+                self.meter.send(changed, slot=slot)
+        self.assertEqual(self.provider.counted, [])
+        self.assertEqual(self.provider.sent, [])
+        self.assertEqual(self.meter.send(request, slot=slot), self.provider.output)
 
     def test_slot_deadline_during_count_prevents_generation(self):
         request = dict(REQUEST, text={"format": {"type": "json_schema", "strict": True, "schema": SCHEMA}})

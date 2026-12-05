@@ -4,7 +4,40 @@ import hashlib
 import json
 from pathlib import Path
 
-from meta_research.suite_ledger import _digest
+from registry.store import _json
+
+
+def _digest(value):
+    return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
+
+
+def verify_preflight(codex, started, context):
+    observed = {"model": started.model, "provider": started.model_provider, "cli_version": started.thread.cli_version,
+                "effort": started.reasoning_effort.value if started.reasoning_effort is not None else None}
+    server = codex.metadata.serverInfo
+    reported_version = (server.version or "").split(maxsplit=1) if server is not None else []
+    if started.thread.turns or observed != context or reported_version[:1] != [context["cli_version"]]:
+        raise ValueError("preflight model context differs from registration")
+    return observed
+
+
+def read_context(path, thread_id):
+    """記録からモデルと推論設定だけを抜き出す。"""
+    path = Path(path)
+    before = path.stat()
+    data = path.read_bytes()
+    after = path.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValueError("thread log changed while reading")
+    events = [json.loads(line) for line in data.splitlines()]
+    metadata = [event["payload"] for event in events if event.get("type") == "session_meta"
+                and event.get("payload", {}).get("id") == thread_id]
+    contexts = [event["payload"] for event in events if event.get("type") == "turn_context"]
+    if len(metadata) != 1 or len(contexts) != 1 or not isinstance(contexts[0].get("model"), str):
+        raise ValueError("thread model context is incomplete")
+    return {"model": contexts[0]["model"], "effort": contexts[0].get("effort"),
+            "provider": metadata[0].get("model_provider"), "cli_version": metadata[0].get("cli_version"),
+            "log_sha256": hashlib.sha256(data).hexdigest()}
 
 
 def instruction_sources_sha256(started):

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
@@ -28,6 +29,28 @@ class IsolatedMeterTests(unittest.TestCase):
         for frame in (b'{"kind":"request"}', b"[]\n", b""):
             with self.subTest(frame=frame), self.assertRaises(ValueError):
                 _decode(frame)
+
+    def test_creation_timeout_recovers_only_a_container_with_the_trial_label(self):
+        for same_label in (True, False):
+            with self.subTest(same_label=same_label), tempfile.TemporaryDirectory() as directory:
+                with (patch.object(meter_isolation, "_docker", side_effect=subprocess.TimeoutExpired("create", 1)) as create,
+                      patch.object(meter_isolation, "_listed_container") as lookup,
+                      patch.object(meter_isolation, "_remove") as remove):
+
+                    def listed(name):
+                        args = create.call_args.args
+                        self.assertEqual(name, args[args.index("--name") + 1])
+                        label = args[args.index("--label") + 1].split("=", 1)[1]
+                        return {"labels": {"numerai.isolated_sources": label if same_label else "mismatched"}}
+
+                    lookup.side_effect = listed
+                    with self.assertRaises(TimeoutError), meter_isolation.isolated_container(
+                            Path(directory) / "trial", "sha256:" + "a" * 64, MODEL, time.monotonic() + 60):
+                        self.fail("a failed create must not start the trial")
+                    if same_label:
+                        remove.assert_called_once_with(lookup.call_args.args[0])
+                    else:
+                        remove.assert_not_called()
 
     @unittest.skipUnless(os.getenv("NUMERAI_TEST_META_ISOLATION_IMAGE"), "fixed Linux SDK image is opt-in")
     def test_linux_sdk_can_generate_only_via_frozen_host_meter(self):

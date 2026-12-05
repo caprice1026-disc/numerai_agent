@@ -1,6 +1,6 @@
-"""SDK のネットワークを切り、固定の合成課題をホストの計測器へ渡す。"""
+"""通信隔離された SDK の生成要求をホストで検証し、計測する。"""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import base64
 import hashlib
 import json
@@ -16,12 +16,15 @@ from threading import Thread, Timer
 import time
 import uuid
 
-from openai_codex import ApprovalMode, Codex, CodexConfig, Sandbox
+from openai_codex import Codex, CodexConfig, Thread as CodexThread
+from openai_codex.generated.v2_all import ThreadStartParams
 
 from meta_research.response_meter import (BudgetRefused, GenerationSlot, LOCAL_PROVIDER, _payload,
-                                         metered_endpoint, provider_environment, provider_overrides)
-from orchestrator.container_runner import _docker
-from orchestrator.sdk_probe import RESTRICTED_CONFIG, SCHEMA, run_turn, verify_mcp_scope
+                                         metered_endpoint, provider_environment, provider_overrides, wire_template_sha256)
+from meta_research.selection_context import initial_input_sha256, instruction_sources_sha256, read_context, verify_preflight
+from orchestrator.container_runner import _docker, _inspect as _listed_container
+from orchestrator.sdk_probe import RESTRICTED_CONFIG, SCHEMA, run_turn, verify_mcp_scope, verify_thread_identity
+from orchestrator.session_log import _log_path, _verify_log
 from orchestrator.thread_usage import collect_tree
 from registry.store import Registry, _json
 
@@ -29,8 +32,11 @@ from registry.store import Registry, _json
 PROMPT = 'Return {"result":0} for this isolated synthetic transport check.'
 SDK_VERSION = "0.174.0"
 FRAME_LIMIT = 6 * 1024 * 1024
+ISOLATED_CONFIG = RESTRICTED_CONFIG + ("features.shell_tool=false", "features.skill_search=false",
+                                      "features.memories=false", "features.hooks=false", "project_doc_max_bytes=0")
 SOURCES = ("meta_research/meter_isolation.py", "meta_research/response_meter.py", "orchestrator/container_runner.py",
-           "orchestrator/budget.py", "orchestrator/sdk_probe.py", "orchestrator/thread_usage.py", "registry/store.py")
+           "meta_research/selection_context.py", "orchestrator/budget.py", "orchestrator/sdk_probe.py",
+           "orchestrator/session_log.py", "orchestrator/thread_usage.py", "registry/store.py")
 
 
 def _send(stream, value):
@@ -69,35 +75,55 @@ def container_main(model):
     if names != ["lo"] or os.geteuid() != 65534 or any(os.getenv(name) for name in (
             "OPENAI_API_KEY", "NUMERAI_META_OPENAI_API_KEY")):
         raise ValueError("unexpected network, user or credentials inside SDK container")
+    setup = _decode(sys.stdin.buffer.readline(FRAME_LIMIT + 1))
+    if set(setup) != {"prompt", "schema", "effort", "instruction_sources_sha256"}:
+        raise ValueError("invalid isolated SDK setup")
+    prompt, schema, effort = setup["prompt"], setup["schema"], setup["effort"]
+    context = {"model": model, "provider": LOCAL_PROVIDER, "cli_version": SDK_VERSION, "effort": effort}
     workspace = Path("/tmp/numerai-sdk-proof")
     workspace.mkdir()
     home = workspace / "home"
     home.mkdir()
     relay = _Relay()
     with metered_endpoint(relay) as url:
-        options = provider_overrides(RESTRICTED_CONFIG + ("features.shell_tool=false", "project_doc_max_bytes=0"), model, url)
+        options = provider_overrides(ISOLATED_CONFIG, model, url)
         with Codex(CodexConfig(cwd=str(workspace), config_overrides=options, env=provider_environment(home))) as codex:
-            thread = codex.thread_start(model=model, model_provider=LOCAL_PROVIDER, cwd=str(workspace),
-                                        sandbox=Sandbox.read_only, approval_mode=ApprovalMode.deny_all,
-                                        config={"model_reasoning_effort": "low"})
+            started = codex._client.thread_start(ThreadStartParams(
+                model=model, model_provider=LOCAL_PROVIDER, cwd=str(workspace), sandbox="read-only",
+                approval_policy="never", config={"model_reasoning_effort": effort}))
+            verify_preflight(codex, started, context)
+            sources_hash = instruction_sources_sha256(started)
+            if setup["instruction_sources_sha256"] not in (None, sources_hash):
+                raise ValueError("isolated instruction sources differ from registration")
+            thread = CodexThread(codex._client, started.thread.id)
             verify_mcp_scope(codex, thread)
-            runtime = thread.read().thread
-            if runtime.cli_version != SDK_VERSION or runtime.model_provider != LOCAL_PROVIDER or runtime.model != model:
-                raise ValueError("SDK runtime differs from the frozen container configuration")
+            proof = {"status": "refused", "interfaces": names, "sdk_version": SDK_VERSION,
+                     "configured_context": context, "instruction_sources_sha256": sources_hash}
             try:
-                result = run_turn(thread, PROMPT, timeout_seconds=45)
+                result = run_turn(thread, prompt, timeout_seconds=45, output_schema=schema)
             except RuntimeError:
                 if not relay.refused:
                     raise
-                proof = {"status": "refused", "interfaces": names, "sdk_version": runtime.cli_version}
             else:
-                if result.status.value != "completed" or json.loads(result.final_response) != {"result": 0} or result.usage is None:
-                    raise ValueError("isolated SDK did not complete the fixed synthetic task")
-                usage = collect_tree(codex, [thread.id], home / "sessions", max_threads=1)
-                fields = ("input_tokens", "output_tokens", "total_tokens")
-                proof = {"status": "observed", "interfaces": names, "sdk_version": runtime.cli_version,
-                         "usage": {field: getattr(result.usage.total, field) for field in fields},
-                         "response_ids_sha256": usage["response_ids_sha256"], "log_total": usage["total_tokens"]}
+                if result.status.value != "completed" or result.final_response is None or result.usage is None:
+                    raise ValueError("isolated SDK did not complete the task")
+                answer = json.loads(result.final_response)
+                sessions = home / "sessions"
+                sdk_usage = result.usage.model_dump(mode="json")
+                usage = collect_tree(codex, [thread.id], sessions, max_threads=1)
+                log = _log_path(thread.id, session_root=sessions)
+                log_hash = _verify_log(log, thread.id, prompt, answer, usage, sdk_usage=sdk_usage, turn_id=result.id)
+                observed = read_context(log, thread.id)
+                if observed != {**context, "log_sha256": log_hash}:
+                    raise ValueError("isolated session log model context differs from configuration")
+                types = sorted({getattr(item.root if hasattr(item, "root") else item, "type", "unknown")
+                                for item in result.items})
+                if set(types) - {"userMessage", "agentMessage", "reasoning"}:
+                    raise ValueError("unexpected item in an isolated prompt-only turn")
+                proof.update(status="observed", thread_id=thread.id, turn_id=result.id, answer=answer,
+                             sdk_usage=sdk_usage, usage=usage, context=observed, item_types=types,
+                             identity=verify_thread_identity(codex, thread.id, None, None),
+                             initial_input_sha256=initial_input_sha256(log, prompt, workspace, log_hash))
     _send(sys.stdout.buffer, {"kind": "result", "proof": proof})
 
 
@@ -131,7 +157,19 @@ def _stop(job):
     _docker("stop", "--time", "0", job, timeout=15, check=False)
 
 
-def _session(job, deadline, meter, slot, model):
+def _remove(job):
+    state = _inspect(job)["State"]
+    if state["Status"] == "running":
+        _stop(job)
+        state = _inspect(job)["State"]
+    if state["Status"] not in {"created", "exited"}:
+        raise RuntimeError("isolated container termination was not established")
+    _docker("rm", job, timeout=10)
+    return state
+
+
+def isolated_observe(job, slot, model, *, meter=None, output_limit=16, effort="low", instruction_sources=None):
+    deadline = slot.deadline
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("isolated SDK deadline elapsed before launch")
@@ -145,11 +183,17 @@ def _session(job, deadline, meter, slot, model):
         frames = Queue(maxsize=3)
         reader = Thread(target=_read_output, args=(attached.stdout, frames), daemon=True)
         reader.start()
+        _send(attached.stdin, {"prompt": slot.prompt, "schema": slot.schema, "effort": effort,
+                              "instruction_sources_sha256": instruction_sources})
         request = _decode(frames.get(timeout=max(0, deadline - time.monotonic())))
         if set(request) != {"kind", "body"} or request["kind"] != "request":
             raise ValueError("the container did not send the fixed generation request")
-        counted, _ = _payload(request["body"], model, meter.output_limit if meter is not None else 16)
+        cap = meter.output_limit if meter is not None else output_limit
+        counted, effective_cap = _payload(request["body"], model, cap)
+        if effective_cap != cap:
+            raise BudgetRefused("isolated generation attempted a different output limit")
         wire_sha256 = hashlib.sha256(_json(counted).encode()).hexdigest()
+        template_sha256 = wire_template_sha256(counted, slot.prompt)
         reply = {"kind": "refused"}
         if meter is None:
             slot.verify(counted)
@@ -169,7 +213,14 @@ def _session(job, deadline, meter, slot, model):
             raise ValueError("the container emitted an unexpected extra frame")
         if attached.wait(timeout=max(0, deadline - time.monotonic())) != 0 or time.monotonic() >= deadline:
             raise RuntimeError("isolated SDK did not exit within its deadline")
-        return wire_sha256, result["proof"], reply["kind"] == "response"
+        proof = result["proof"]
+        admitted = reply["kind"] == "response"
+        expected = "observed" if admitted else "refused"
+        if (proof["status"] != expected or proof["interfaces"] != ["lo"] or proof["sdk_version"] != SDK_VERSION
+                or proof["configured_context"] != {"model": model, "provider": LOCAL_PROVIDER,
+                                                    "cli_version": SDK_VERSION, "effort": effort}):
+            raise ValueError("container proof differs from the authorized trial")
+        return wire_sha256, template_sha256, proof, admitted
     except (Empty, subprocess.TimeoutExpired) as exc:
         raise TimeoutError("isolated SDK did not finish in time") from exc
     finally:
@@ -187,18 +238,11 @@ def _session(job, deadline, meter, slot, model):
                 attached.stdout.close()
 
 
-def run_probe(directory, image, model, *, meter=None, wire_sha256=None, timeout=60):
-    """固定の合成課題を通信隔離下で実行し、ホストの使用量と照合する。"""
+@contextmanager
+def isolated_container(directory, image, model, deadline):
     if (not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image)
             or not isinstance(model, str) or not model):
-        raise ValueError("probe requires a fixed local image ID and model")
-    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("probe requires a finite positive deadline")
-    if (meter is None) != (wire_sha256 is None):
-        raise ValueError("metered execution requires a frozen provider input digest")
-    if meter is not None and (meter.model != model or not isinstance(wire_sha256, str)
-                              or not re.fullmatch(r"[a-f0-9]{64}", wire_sha256)):
-        raise ValueError("meter does not match the frozen probe")
+        raise ValueError("isolation requires a fixed local image ID and model")
     root = Path(directory).resolve()
     root.mkdir(exist_ok=False)
     sources = root / "sources"
@@ -211,40 +255,65 @@ def run_probe(directory, image, model, *, meter=None, wire_sha256=None, timeout=
         target.write_bytes(data)
         manifest[name] = hashlib.sha256(data).hexdigest()
     source_sha256 = hashlib.sha256(_json(manifest).encode()).hexdigest()
-    deadline = time.monotonic() + timeout
-    slot = GenerationSlot(uuid.uuid4().hex, PROMPT, SCHEMA, deadline, wire_sha256)
     launch = "import sys; sys.path.insert(0,'/input'); from meta_research.meter_isolation import container_main; container_main(sys.argv[1])"
-    job = _docker("create", "-i", "--pull", "never", "--name", f"numerai-meter-{slot.id}",
-                  "--label", f"numerai.isolated_sources={source_sha256}", "--network", "none", "--log-driver", "none",
-                  "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
-                  "--pids-limit", "64", "--memory", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,nosuid,nodev,size=96m",
-                  "--workdir", "/tmp", "--mount", f"type=bind,source={sources},target=/input,readonly",
-                  "--entrypoint", "/usr/local/bin/python", image, "-I", "-B", "-c", launch, model, timeout=30).stdout.strip()
-    if not re.fullmatch(r"[a-f0-9]{64}", job):
-        raise RuntimeError("Docker did not identify the probe container")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("isolation deadline elapsed before creation")
+    name = f"numerai-meter-{uuid.uuid4().hex}"
+    try:
+        job = _docker("create", "-i", "--pull", "never", "--name", name,
+                      "--label", f"numerai.isolated_sources={source_sha256}", "--network", "none", "--log-driver", "none",
+                      "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
+                      "--pids-limit", "64", "--memory", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,nosuid,nodev,size=96m",
+                      "--workdir", "/tmp", "--mount", f"type=bind,source={sources},target=/input,readonly",
+                      "--entrypoint", "/usr/local/bin/python", image, "-I", "-B", "-c", launch, model,
+                      timeout=min(30, remaining)).stdout.strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", job):
+            raise RuntimeError("Docker did not identify the isolated container")
+    except (subprocess.SubprocessError, RuntimeError) as exc:
+        existing = _listed_container(name)
+        if existing is not None and existing["labels"].get("numerai.isolated_sources") == source_sha256:
+            _remove(name)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise TimeoutError("isolated container creation timed out") from exc
+        raise
+    state = {}
     try:
         _verify_container(_inspect(job), image, source_sha256)
-        digest, proof, admitted = _session(job, deadline, meter, slot, model)
+        yield job, manifest, state
     finally:
-        state = _inspect(job)["State"]
-        if state["Status"] == "running":
-            _stop(job)
-            state = _inspect(job)["State"]
-        if state["Status"] not in {"created", "exited"}:
-            raise RuntimeError("Docker probe termination was not established")
-        _docker("rm", job, timeout=10)
-    expected = "observed" if admitted else "refused"
-    if (state["Status"] != "exited" or state["ExitCode"] != 0 or proof["status"] != expected
-            or proof["interfaces"] != ["lo"] or proof["sdk_version"] != SDK_VERSION):
-        raise ValueError("container proof differs from the authorized trial")
+        state.update(_remove(job))
+
+
+def run_probe(directory, image, model, *, meter=None, wire_sha256=None, timeout=60):
+    """固定の合成課題を通信隔離下で実行し、ホストの使用量と照合する。"""
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("probe requires a finite positive deadline")
+    if (meter is None) != (wire_sha256 is None):
+        raise ValueError("metered execution requires a frozen provider input digest")
+    if meter is not None and (meter.model != model or not isinstance(wire_sha256, str)
+                              or not re.fullmatch(r"[a-f0-9]{64}", wire_sha256)):
+        raise ValueError("meter does not match the frozen probe")
+    root = Path(directory).resolve()
+    deadline = time.monotonic() + timeout
+    slot = GenerationSlot(uuid.uuid4().hex, PROMPT, SCHEMA, deadline, wire_sha256)
+    with isolated_container(directory, image, model, deadline) as (job, manifest, state):
+        digest, _, observed, admitted = isolated_observe(job, slot, model, meter=meter)
+    if state["Status"] != "exited" or state["ExitCode"] != 0:
+        raise ValueError("isolated probe did not exit cleanly")
+    proof = {key: observed[key] for key in ("status", "interfaces", "sdk_version")}
     if admitted:
         with closing(Registry(meter.path)) as registry:
             receipt = registry.get_attempt(slot.id)
         result = receipt["result"]
         response_hash = hashlib.sha256(json.dumps([result["response_id"]], separators=(",", ":")).encode()).hexdigest()
+        fields = ("input_tokens", "output_tokens", "total_tokens")
+        proof.update(response_ids_sha256=observed["usage"]["response_ids_sha256"],
+                     log_total=observed["usage"]["total_tokens"],
+                     usage={field: observed["sdk_usage"]["total"][field] for field in fields})
         if (receipt["status"] != "succeeded" or result["status"] != "completed" or proof["response_ids_sha256"] != response_hash
                 or proof["log_total"] != result["total_tokens"]
-                or proof["usage"] != {field: result[field] for field in ("input_tokens", "output_tokens", "total_tokens")}):
+                or proof["usage"] != {field: result[field] for field in fields} or observed["answer"] != {"result": 0}):
             raise ValueError("isolated SDK usage disagrees with the host ledger")
     report = {"image": image, "sources": manifest, "wire_sha256": digest, "admitted": admitted,
               "provider_slot": slot.id if meter is not None else None,

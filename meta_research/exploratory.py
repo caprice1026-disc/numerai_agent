@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import time
 
+from meta_research.selection_context import read_context
 from orchestrator.agent_toy import _response
 from orchestrator.sdk_probe import run_turn, verify_thread_identity
 from orchestrator.thread_usage import collect_tree
@@ -55,25 +56,6 @@ def _write(path, report):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(temporary, path)
-
-
-def read_context(path, thread_id):
-    """記録からモデルと推論設定だけを抜き出す。"""
-    path = Path(path)
-    before = path.stat()
-    data = path.read_bytes()
-    after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise ValueError("thread log changed while reading")
-    events = [json.loads(line) for line in data.splitlines()]
-    metadata = [event["payload"] for event in events if event.get("type") == "session_meta"
-                and event.get("payload", {}).get("id") == thread_id]
-    contexts = [event["payload"] for event in events if event.get("type") == "turn_context"]
-    if len(metadata) != 1 or len(contexts) != 1 or not isinstance(contexts[0].get("model"), str):
-        raise ValueError("thread model context is incomplete")
-    return {"model": contexts[0]["model"], "effort": contexts[0].get("effort"),
-            "provider": metadata[0].get("model_provider"), "cli_version": metadata[0].get("cli_version"),
-            "log_sha256": hashlib.sha256(data).hexdigest()}
 
 
 def run(directory):

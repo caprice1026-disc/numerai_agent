@@ -31,7 +31,7 @@
 
 ## Concrete Steps
 
-推薦候補を確認する計画には `evaluation` を追加し、`public_key` に署名用Ed25519公開鍵の先頭２項目、`minimum_candidate_gain` に対照より多く正答すべき件数を指定する。選択ランナーから登録する場合は、計測付きの実サービス設定と `register` の `--evaluation <policy.json>` を使う。
+推薦候補を確認する計画には `evaluation` を追加し、`public_key` に署名用Ed25519公開鍵の先頭２項目、`minimum_candidate_gain` に対照より多く正答すべき件数を指定する。選択ランナーから登録する場合は、認証付きの隔離構成と `register` の `--evaluation <policy.json>` を使う。[隔離した選択ランナー](meta-isolated-selection.md)
 
 評価者は保存された選択結果と照合する資料を読み、`proof.json` に各資料の SHA-256 を指定する。キーは `scoring_sha256`、`authoritative_usage_sha256`、`execution_boundary_sha256`、`independent_suite_sha256`。次の各操作は評価側の台帳と秘密鍵を使う。
 

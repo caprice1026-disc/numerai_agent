@@ -1,4 +1,11 @@
 meta_research/selection_run.py text eol=lf
 meta_research/selection_context.py text eol=lf
 meta_research/response_meter.py text eol=lf
+meta_research/meter_isolation.py text eol=lf
+orchestrator/budget.py text eol=lf
+orchestrator/container_runner.py text eol=lf
+orchestrator/sdk_probe.py text eol=lf
+orchestrator/session_log.py text eol=lf
+orchestrator/thread_usage.py text eol=lf
 orchestrator/worker_deadline.py text eol=lf
+registry/store.py text eol=lf

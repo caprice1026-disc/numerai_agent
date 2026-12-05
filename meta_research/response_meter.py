@@ -1,7 +1,7 @@
 """単一ターンのResponses要求を送信前に予約する。"""
 
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -41,6 +41,22 @@ class BudgetRefused(ValueError):
     """送信を拒否した。"""
 
 
+def wire_template_sha256(payload, prompt):
+    """計数用の入力から、指定されたユーザー課題だけを除いた構造を固定する。"""
+    matches = [(message_index, part_index)
+               for message_index, message in enumerate(payload["input"]) if message["role"] == "user"
+               for part_index, part in enumerate(message["content"]) if part["text"] == prompt]
+    if len(matches) != 1:
+        raise BudgetRefused("provider input template requires exactly one matching user prompt")
+    message_index, part_index = matches[0]
+    messages = list(payload["input"])
+    message = messages[message_index]
+    parts = list(message["content"])
+    parts[part_index] = {**parts[part_index], "text": None}
+    messages[message_index] = {**message, "content": parts}
+    return hashlib.sha256(_json({**payload, "input": messages}).encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class GenerationSlot:
     id: str
@@ -48,6 +64,7 @@ class GenerationSlot:
     schema: dict
     deadline: float
     wire_sha256: str | None = None
+    template_sha256: str | None = field(default=None, kw_only=True)
 
     def require_time(self):
         if time.monotonic() >= self.deadline:
@@ -63,6 +80,8 @@ class GenerationSlot:
             raise BudgetRefused("generation differs from the registered prompt or schema")
         if self.wire_sha256 is not None and hashlib.sha256(_json(payload).encode()).hexdigest() != self.wire_sha256:
             raise BudgetRefused("generation differs from the frozen provider input")
+        if self.template_sha256 is not None and wire_template_sha256(payload, self.prompt) != self.template_sha256:
+            raise BudgetRefused("generation differs from the frozen provider input template")
 
 
 def _payload(body, model, cap):
