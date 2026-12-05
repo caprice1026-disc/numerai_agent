@@ -35,6 +35,8 @@ Memoryの整理によって、実験の証拠まで消えないようにする�
 
 コードは、棄却したtrialも到達可能なcommit参照または不変snapshotを持たせる。commit hashだけを書いて参照を失う運用は、後のcleanupで再現できなくなるため避ける。研究内の最良候補は `research_best_experiment_id`、実際のライブ運用候補は `live_champion_experiment_id` 等の別参照で表現し、失敗候補を削除して作らない。
 
+選出台帳は研究の `research_winner` を研究単位で、ライブの `live_champion` をモデル枠単位で記録する。現在値はそれぞれの履歴の末尾を参照する。更新には現在のイベント ID を指定し、選んだモデルと根拠のハッシュを履歴へ残す。[採用台帳の実装](../.agent/model-selection-ledger.md)
+
 ## 3. 記録の単位と関係
 
 ```mermaid

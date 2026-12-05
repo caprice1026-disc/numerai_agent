@@ -39,7 +39,7 @@
 | Q21 | Numerai認可scope | 読取・提出・stakingの分離が必要 | 各adapterに必要なscopeだけを付与。任意GraphQLの権限も確認 | Phase 7 |
 | Q21a | 評価環境と提出環境の分離 | 非 root・ネットワークなしの Linux コンテナで準備証明を検証し、評価側の合成ラベルと台帳を開けないことを確認した | 本番の実行主体、鍵の配備と更新、評価台帳のアクセス制御、送信開始時の再検証を確認 | Phase 6/7 |
 | Q22 | round別score configuration | v6のneutral指標への移行説明あり。旧roundは旧設定 | live API応答とroundへ紐付け、重みをコードへ恒久固定しない | Phase 7 |
-| Q23 | ライブ昇格とrollback | offline winnerとlive championを分ける | 欠損提出・障害・成熟後の劣化に対する条件を事前定義 | Phase 7 |
+| Q23 | ライブ昇格とrollback | 研究とライブの採用履歴を分離し、ライブ側は署名付き運用判断と提出観測で更新する | 実運用の欠損提出・障害・成熟後の劣化に対する更新基準を事前定義 | Phase 7 |
 
 ## 研究記憶とメタ研究
 

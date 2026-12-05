@@ -67,6 +67,8 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 
 既露出の過去データを訓練・検証期間に分け、固定baselineと公式CORR scorerの接続、２回の再現性も試した。これは未露出Holdoutや時点整合性を証明するバックテストではない。手順と結果は [.agent/real-research-baseline.md](.agent/real-research-baseline.md) を参照。
 
+保存済みの実研究比較を再照合し、12日間の既露出検証で基準モデルを研究側の採用記録に登録した。ライブ運用の採用記録は運用者の署名と提出観測を別に照合する。[採用台帳の実行記録](.agent/model-selection-ledger.md)
+
 同じ既露出データで木の葉の最大数を15から7に変更した候補も比較した。固定baselineと同じ対象・採点器を使った予備結果と制約は [.agent/real-research-comparison.md](.agent/real-research-comparison.md) に記録している。
 
 固定候補を使い、受付中の公開ラウンドの予測をローカルに保存し、候補・入力・予測を記録と照合できるようにした。ラウンド確定後の単日採点は、対象日と全銘柄の検証ラベルがそろう場合に実行する。手順は [予測の保存](.agent/prospective-live.md) と [確定後の採点](.agent/prospective-corr.md) を参照。

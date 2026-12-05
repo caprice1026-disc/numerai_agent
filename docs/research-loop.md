@@ -163,6 +163,8 @@ SDK通知だけで厳密な金額上限を実現できるとは仮定しない�
 
 Research Validationでの最良候補を更新する操作は、通常の探索内の選択である。候補ID、基準、比較結果を保存し、過去候補を削除しない。
 
+保存済みの研究比較では、モデルと採点報告を照合し、同じ日付で測った平均 CORR 差から `research_winner` を記録する。ライブ側の採用は、別の履歴に運用担当者の署名付き判断を記録する。[採用台帳の実行記録](../.agent/model-selection-ledger.md)
+
 ライブへ進む処理は別の状態遷移として扱う。
 
 `candidate_frozen → holdout_checked → promotion_eligible → deployed → live_observed`
