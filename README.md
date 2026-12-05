@@ -67,6 +67,8 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 
 評価環境で再検証した提出準備を署名付きで引き渡し、受取側で保護ラベルにアクセスせず、提出先とパッケージを照合できる。[引き渡し手順](deployment/README.md#提出準備の引き渡し)
 
+モデルのアップロード送信は署名済みの設定と送信権を確認し、ファイル転送の成功後に登録を一度だけ試みる。応答を失った場合に再送せず、照合待ちの記録を保持することを模擬通信で確認した。[送信と再照合の手順](.agent/numerai-model-upload-dispatch.md)
+
 既露出の過去データを訓練・検証期間に分け、固定baselineと公式CORR scorerの接続、２回の再現性も試した。これは未露出Holdoutや時点整合性を証明するバックテストではない。手順と結果は [.agent/real-research-baseline.md](.agent/real-research-baseline.md) を参照。
 
 保存済みの実研究比較を再照合し、12日間の既露出検証で基準モデルを研究側の採用記録に登録した。ライブ運用の採用記録は運用者の署名と提出観測を別に照合する。[採用台帳の実行記録](.agent/model-selection-ledger.md)

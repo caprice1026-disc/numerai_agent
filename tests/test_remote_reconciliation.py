@@ -47,8 +47,7 @@ class ReadOnlyAPI:
         return self.response
 
     def get_current_round(self):
-        self.calls.append(("get_current_round",))
-        return ROUND + 1
+        raise AssertionError("reconciliation must use its recorded round")
 
 
 class SyntheticDeploymentLedger(DeploymentLedger):
@@ -104,7 +103,7 @@ class RemoteReconciliationTests(unittest.TestCase):
         other_round = submission(id="old-submission", round={"id": "old-round", "number": ROUND - 1})
         api = ReadOnlyAPI(uploads=[upload(), upload(id="other-upload")], submissions=[other_round, submission()])
         observed = self.observe(api)
-        self.assertEqual(api.calls, [("raw_query", {"model": MODEL}, True), ("get_current_round",)])
+        self.assertEqual(api.calls, [("raw_query", {"model": MODEL}, True)])
         for field in ("triggers", "computePickleUploadId", "submissionId", "triggerId", "roundId"):
             self.assertRegex(api.query, rf"\b{field}\b")
         self.assertEqual({key: observed[key] for key in ("version", "model_id", "round_number", "remote_id", "kind",

@@ -27,4 +27,10 @@ python -m deployment.handoff handoff.json handoff.json.sig evaluator.pub candida
 
 受取環境の Linux コンテナで検証を試す手順は、[署名付き引き渡しの実行記録](../.agent/deployment-signed-handoff.md#concrete-steps) を参照。
 
+## Classic モデル送信のローカル検証
+
+ホスト推論用のモデルは、署名付き準備証明、別途指定した提出先、固定した設定とパッケージを照合し、現在の保護台帳で送信権を取得する。対象ラウンドの受付と PUT の成功を確認してから１回だけ登録を呼び、返されたアップロードIDを既存の遠隔照合へ渡す。送信権取得後に結果が不明になった要求は、再送せず照合を待つ。[モデル送信の実行計画](../.agent/numerai-model-upload-dispatch.md)
+
+ここで扱うのは Classic のホスト推論に使うモデルの登録で、自前推論による CSV 提出は別経路である。送信ライブラリは、PUT の失敗や登録応答の途絶後に再送が始まらないことを含め、模擬通信で検証した。実運用には、保護台帳へ照会して送信権を取得できる構成、提出側の限定認証、送信先と割当の運用確認が必要になる。[Numerai Model Uploads](https://docs.numer.ai/numerai-tournament/submissions/model-uploads)
+
 [設計文書](../docs/numerai-integration.md)を参照。

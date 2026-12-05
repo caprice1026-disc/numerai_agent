@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 
 from deployment.ledger import DeploymentLedger
-from deployment.numerai import read_model_state
+from deployment.numerai import read_model_records
 from registry.store import Registry, _json
 
 
@@ -124,7 +124,7 @@ def reconcile(api, ledger, request_id, observation_id):
                    "expected_tickers": expected, "status": "unknown_remote_id", "upload": None, "trigger": None,
                    "submission": None}
     if remote_id is not None:
-        state = read_model_state(api, request["model_id"])
+        state = read_model_records(api, request["model_id"])
         uploads, submissions = _index(state["uploads"]), _index(state["submissions"])
         round_numbers = {identity: _round(row)[0] for identity, row in submissions.items()}
         possible = [row for identity, row in submissions.items() if round_numbers[identity] in (None, request["round_number"])]

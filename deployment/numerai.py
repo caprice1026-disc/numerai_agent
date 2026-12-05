@@ -19,7 +19,7 @@ query ($model: ID!) {
 """
 
 
-def read_model_state(api, model_id):
+def read_model_records(api, model_id):
     if not isinstance(model_id, str) or not model_id.strip():
         raise ValueError("model_id must be a non-empty string")
     response = api.raw_query(QUERY, {"model": model_id}, authorization=True)
@@ -34,8 +34,12 @@ def read_model_state(api, model_id):
     for submission in data["submissions"]:
         if not isinstance(submission, dict) or not submission.get("id"):
             raise RuntimeError("Numerai returned an invalid submission record")
+    return {"model_id": model_id, "uploads": data["computePickles"], "submissions": data["submissions"]}
+
+
+def read_model_state(api, model_id):
+    state = read_model_records(api, model_id)
     round_number = api.get_current_round()
     if type(round_number) is not int or round_number <= 0:
         raise RuntimeError("Numerai returned an invalid current round")
-    return {"model_id": model_id, "current_round": round_number,
-            "uploads": data["computePickles"], "submissions": data["submissions"]}
+    return {**state, "current_round": round_number}

@@ -19,6 +19,7 @@ import pandas as pd
 
 from evaluation.scorer import score
 from evaluation.candidate import CandidateFiles
+from evaluation.deployment_claim import claim_upload
 from evaluation.deployment_handoff import build_handoff
 from evaluation.holdout import HoldoutLedger, policy_hash
 from evaluation.holdout_feedback import authorize_feedback
@@ -523,7 +524,8 @@ class HoldoutIsolationTests(unittest.TestCase):
 
     def assert_review_gates_deployment(self, registry, candidate_id, query, package_sha256, review_options, key):
         request = {"request_id": "request", "model_id": "model", "round_number": 1413, "candidate_id": candidate_id,
-                   "holdout_query_id": query, "package_sha256": package_sha256, "spec": {"synthetic": True}}
+                   "holdout_query_id": query, "package_sha256": package_sha256,
+                   "spec": {"synthetic": True, "remote_kind": "upload"}}
         with self.assertRaisesRegex(ValueError, "independent review evidence is not verified"):
             VerifiedDeploymentLedger(registry).prepare(**request)
 
@@ -615,7 +617,9 @@ class HoldoutIsolationTests(unittest.TestCase):
             query = request["holdout_query_id"]
             exposed_deployment.prepare("other-request", "other-model", request["round_number"], request["candidate_id"],
                                        query, request["package_sha256"], request["spec"])
-            self.assertTrue(exposed_deployment.claim_send("other-request"))
+            other_statement = json.loads(build_handoff(exposed_deployment, "other-request"))
+            self.assertTrue(claim_upload(exposed_deployment, other_statement, request["spec"]))
+            self.assertFalse(claim_upload(exposed_deployment, other_statement, request["spec"]))
             with self.assertRaisesRegex(ValueError, "not prepared for handoff"):
                 build_handoff(exposed_deployment, "other-request")
             self.assertEqual(exposed_deployment.get_request("other-request")["state"], "sending")
@@ -626,7 +630,7 @@ class HoldoutIsolationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no matching passed holdout"):
                 build_handoff(exposed_deployment, request_id)
             with self.assertRaisesRegex(ValueError, "no matching passed holdout"):
-                exposed_deployment.claim_send(request_id)
+                claim_upload(exposed_deployment, observed, request["spec"])
             self.assertEqual(exposed_deployment.get_request(request_id), request)
             self.assertEqual(verify_handoff(*arguments, **identity), observed)
 

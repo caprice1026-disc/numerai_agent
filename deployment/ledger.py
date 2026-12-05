@@ -82,17 +82,21 @@ class DeploymentLedger:
             self.connection.execute("ROLLBACK")
             raise
 
+    def _claim_send(self, request_id):
+        row = self.connection.execute("SELECT state, candidate_id, holdout_query_id, package_sha256 FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
+        if row is None:
+            raise ValueError("unknown deployment request")
+        self._check_holdout(row[1], row[2])
+        self._check_package(row[1], row[3])
+        claimed = row[0] == "prepared"
+        if claimed:
+            self.connection.execute("UPDATE deployment_requests SET state = 'sending' WHERE request_id = ?", (request_id,))
+        return claimed
+
     def claim_send(self, request_id):
         self.connection.execute("BEGIN IMMEDIATE")
         try:
-            row = self.connection.execute("SELECT state, candidate_id, holdout_query_id, package_sha256 FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
-            if row is None:
-                raise ValueError("unknown deployment request")
-            self._check_holdout(row[1], row[2])
-            self._check_package(row[1], row[3])
-            claimed = row[0] == "prepared"
-            if claimed:
-                self.connection.execute("UPDATE deployment_requests SET state = 'sending' WHERE request_id = ?", (request_id,))
+            claimed = self._claim_send(request_id)
             self.connection.execute("COMMIT")
             return claimed
         except Exception:
