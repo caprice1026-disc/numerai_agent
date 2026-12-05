@@ -124,6 +124,8 @@ Authorization = "NUMERAI_MCP_AUTH"
 
 現在の `deployment.provenance.VerifiedDeploymentLedger` は、候補・評価データ・基準モデルと、特徴量専用 Docker 推論からの採点記録を検証し、独立reviewの実体が未検証のため提出準備と送信開始を拒否する。独立reviewの検証を実装した場合は、候補から作ったパッケージも照合する。`DeploymentLedger` 単体もパッケージの照合方法を持たないため、これらの操作を拒否する。どちらもNumeraiへ送信しない。分離採点は合成データでの試作であり、過去データの時点整合性は未検証。SQLiteや成果物を書き換えられる同一OS権限の相手を防ぐ境界でもない。
 
+`deployment.probe_binding` は、保存済みの隔離 package job の入力・固定コード・image・実行条件・出力を照合してから候補と package を結び付ける。後の照合でも元の記録とファイルを再検査する。由来の記録がない旧 package は自動的に信頼せず、local build の場合は同じ入力と runtime で作り直して登録する。これはモデルの昇格や送信の許可ではない。
+
 自前環境でlive特徴量から推論し、予測だけを送る。モデルと実装を自分の環境へ置ける。APIの認証・期限確認・推論・提出・失敗時の復旧を、自前のSubmission Workerが管理する。[Submissions](https://docs.numer.ai/numerai-tournament/submissions)
 
 v6の公式提出例は、`numerai_ticker`に整合した予測をrank化し、`prediction`列として保存する。学習時の正確な特徴量順序を再利用する。

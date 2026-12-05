@@ -19,6 +19,17 @@ class CandidatePackages:
             sha256 TEXT NOT NULL, created_at TEXT NOT NULL,
             PRIMARY KEY(candidate_id, sha256)
         )""")
+        self.connection.execute("""CREATE TABLE IF NOT EXISTS candidate_package_probes (
+            candidate_id TEXT NOT NULL, sha256 TEXT NOT NULL, probe_directory TEXT NOT NULL,
+            spec_sha256 TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY(candidate_id, sha256),
+            FOREIGN KEY(candidate_id, sha256) REFERENCES candidate_packages(candidate_id, sha256)
+        )""")
+        self.connection.execute("""CREATE TABLE IF NOT EXISTS candidate_package_origins (
+            candidate_id TEXT NOT NULL, sha256 TEXT NOT NULL, origin TEXT NOT NULL CHECK(origin IN ('local', 'probe')),
+            PRIMARY KEY(candidate_id, sha256),
+            FOREIGN KEY(candidate_id, sha256) REFERENCES candidate_packages(candidate_id, sha256)
+        )""")
 
     def build(self, candidate_id, output_path, artifact_id, trial_id, registry):
         if registry.connection is not self.connection:
@@ -40,6 +51,11 @@ class CandidatePackages:
                 raise ValueError("package already has a different artifact binding")
             self.connection.execute("INSERT OR IGNORE INTO candidate_packages VALUES (?, ?, ?, ?)",
                                     (candidate_id, artifact_id, result["package_sha256"], _now()))
+            key = (candidate_id, result["package_sha256"])
+            origin = self.connection.execute("SELECT origin FROM candidate_package_origins WHERE candidate_id = ? AND sha256 = ?", key).fetchone()
+            if origin is not None and origin != ("local",):
+                raise ValueError("package already has a different origin")
+            self.connection.execute("INSERT OR IGNORE INTO candidate_package_origins VALUES (?, ?, 'local')", key)
             self.connection.execute("COMMIT")
         except Exception:
             self.connection.execute("ROLLBACK")
@@ -49,7 +65,7 @@ class CandidatePackages:
     def verify(self, candidate_id, package_sha256, registry):
         if registry.connection is not self.connection:
             raise ValueError("registry connection must match")
-        self.candidates.read(candidate_id)
+        contents = self.candidates.read(candidate_id)
         row = self.connection.execute("SELECT artifact_id FROM candidate_packages WHERE candidate_id = ? AND sha256 = ?",
                                       (candidate_id, package_sha256)).fetchone()
         if row is None:
@@ -58,6 +74,17 @@ class CandidatePackages:
         if (artifact["kind"] != "submission_package" or artifact["visibility"] != "research"
                 or artifact["sha256"] != package_sha256 or not registry.verify_artifact(row[0])):
             raise ValueError("package artifact hash mismatch")
+        key = (candidate_id, package_sha256)
+        origin = self.connection.execute("SELECT origin FROM candidate_package_origins WHERE candidate_id = ? AND sha256 = ?", key).fetchone()
+        probe = self.connection.execute("SELECT probe_directory, spec_sha256 FROM candidate_package_probes "
+                                        "WHERE candidate_id = ? AND sha256 = ?", key).fetchone()
+        if origin == ("probe",) and probe is not None:
+            from deployment.probe_binding import inspect_probe
+            evidence = inspect_probe(candidate_id, contents, probe[0])
+            if evidence["package_sha256"] != package_sha256 or evidence["spec_sha256"] != probe[1]:
+                raise ValueError("package probe evidence differs from binding")
+        elif origin != ("local",) or probe is not None:
+            raise ValueError("package origin evidence is missing or inconsistent")
 
 
 class VerifiedDeploymentLedger(DeploymentLedger):

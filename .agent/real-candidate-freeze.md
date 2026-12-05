@@ -52,7 +52,7 @@
 
 候補の Registry と７部品は `runs/real-frozen-baseline-20261205/` に保存した。初回の検証では source job fingerprint の手入力を誤って拒否されたが、実際の保存値を再確認して修正し、出力ディレクトリが作られていなかったことを確認した後に実行した。元の Registry を読み取り専用で扱い、改変した別コピーを拒否する実データ統合テストは成功した。元 DB のハッシュが変わらず、再実行では同じ候補 ID を返し、学習 job は再起動していない。
 
-固定候補から Python 3.13・LightGBM 4.5.0 のネットワークなし環境で package を生成し、公式 predict.py と同じローカル環境で過去 live 入力を推論した。独立した３回とも package の SHA-256 は `b28b63dc03a5fb836f2b1a6cfdb7e8c3df7d007026f43159026f331b8edc2f81`、7,026 銘柄の予測の SHA-256 は `e698c3b7330b1c2e4016c7229a3759ee3fea52b8bbbdbab6582d5b18aca72af5` で、元の技術試験とも一致した。結果は `runs/real-candidate-package-20261205/`、`runs/real-candidate-package-20261205-v2/`、`runs/real-candidate-package-20261205-v3/` に記録した。３回目は事前に２ job・240 秒を予算台帳に予約し、実測できない wall-clock は不明のまま予約を保持した。同じ出力先への二重起動を拒否するテストも成功した。これらのローカル Docker イメージは公式環境の定義から構築したもので、Numerai が配布した完成 image と bit 単位で一致すると主張しない。パッケージを本番提出用台帳に登録せず、送信もしていない。
+固定候補から Python 3.13・LightGBM 4.5.0 のネットワークなし環境で package を生成し、公式 predict.py と同じローカル環境で過去 live 入力を推論した。独立した３回とも package の SHA-256 は `b28b63dc03a5fb836f2b1a6cfdb7e8c3df7d007026f43159026f331b8edc2f81`、7,026 銘柄の予測の SHA-256 は `e698c3b7330b1c2e4016c7229a3759ee3fea52b8bbbdbab6582d5b18aca72af5` で、元の技術試験とも一致した。結果は `runs/real-candidate-package-20261205/`、`runs/real-candidate-package-20261205-v2/`、`runs/real-candidate-package-20261205-v3/` に記録した。３回目は事前に２ job・240 秒を予算台帳に予約し、実測できない wall-clock は不明のまま予約を保持した。同じ出力先への二重起動を拒否するテストも成功した。これらのローカル Docker イメージは公式環境の定義から構築したもので、Numerai が配布した完成 image と bit 単位で一致すると主張しない。その後、保存済み job を再照合して package を候補台帳に結び付けたが、昇格や送信はしていない。
 
 ## Interfaces and Dependencies
 
@@ -65,3 +65,5 @@
 2026-12-05 実行追記: 上記の３回の package・推論と、出力先の再使用を拒否する試験が成功した。２回目以降は出力の種類と通常ファイルであることも確認し、３回目は予算台帳への予約も記録した。
 
 2026-12-05 検証追記: Docker・公式推論・Windows 分離・実データの試験を含む全 99 テストは `Ran 99 tests in 74.804s`、`OK`。package report のモデル hash、欠損方針、特徴量順序と runtime も、実際の report と改変した入力で検証した。SDK 終了時に未閉鎖ストリームの ResourceWarning が２件出た。未知の wall-clock は確定値に置き換えていない。
+
+2026-12-05 来歴追記: 保存済み job の入力・固定コード・image・出力を照合し、実候補の Registry に package の実体と来歴を結び付けた。詳細は `.agent/isolated-package-binding.md`。未検証 review による提出停止は変わらない。
