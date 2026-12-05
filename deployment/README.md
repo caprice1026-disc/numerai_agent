@@ -2,7 +2,7 @@
 
 状態：Numeraiの公開状態取得、送信要求の台帳、LightGBM予測関数とpackage作成を実装した。公式commitのPython 3.13環境で合成モデルの推論を確認した。凍結した実候補と隔離jobで作成したpackageの来歴も再照合した。実送信と遠隔状態の確定は未実施。[実候補とpackageの照合](../.agent/isolated-package-binding.md)
 
-NumerAPI/MCP adapter、モデル登録、提出、remote状態の照合を実装する。
+既知の遠隔IDから、対象モデル・ラウンドの提出を読み直して観測を台帳へ保存できる。モデルアップロードは実行トリガーと提出のIDを相互に照合する。[遠隔IDからの再照合](../.agent/numerai-remote-reconciliation.md)
 
 提出credentialを研究セッションに渡さない。アップロードIDだけで完了とせず、受理・割当・roundを追跡する。
 

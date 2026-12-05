@@ -30,7 +30,7 @@ GraphQL introspectionで `computePickles` はvalidation・diagnostics・trigger�
 
 ## 結果と振り返り
 
-作業中。単なるAPI接続は提出成功やroundへの割当の証明ではない。
+公開スキーマでアップロード、実行トリガー、提出を識別子で結ぶ項目を確認した。既知の遠隔IDから対象ラウンドで観測された提出を再照合し、台帳へ保存する。実サービスの非空応答と実送信の照合は未検証。[遠隔IDからの再照合](numerai-remote-reconciliation.md)
 
 ## 背景と配置
 
@@ -64,7 +64,7 @@ GraphQL introspectionで `computePickles` はvalidation・diagnostics・trigger�
 
 追記（2026-12-05）：上記は当時の結果。以後、実データで作成した固定候補と package の由来を結び付けた（詳細は `isolated-package-binding.md`）。実提出は未実施。Live Monitor の読み取り実装と実アカウントでの空の提出状態の検証については `live-monitor.md` を参照。
 
-`deployment.ledger.DeploymentLedger` はpass済みと記録された候補のみ要求登録を許し、同一モデル枠・roundの同時要求と送信権の重複取得を拒否する。送信結果不明のまま自動再送せず、遠隔IDと観測を後から保存できる。現時点では証拠のOS境界、packageと凍結候補の実体照合、実送信・遠隔terminal判定を実装していないため、この台帳単体を提出許可とみなさない。
+`deployment.ledger.DeploymentLedger` はpass済みと記録された候補のみ要求登録を許し、同一モデル枠・roundの同時要求と送信権の重複取得を拒否する。送信結果不明のまま自動再送せず、遠隔IDと観測を後から保存できる。候補とpackageの実体照合は照合付き台帳で試験済み。OS境界、実送信の認可、遠隔終端状態の実測は残っている。[実候補とpackageの来歴](isolated-package-binding.md)
 
 送信要求の登録時とclaim時には、保存済みreceiptの存在・hash・候補・cohort・判定を照合し、固定policyによる判定を再計算する。欠損や破損は拒否する。ただし同じDBへの書き換え権限がある相手に対する認証や隔離ではない。
 

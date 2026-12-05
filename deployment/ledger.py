@@ -132,15 +132,35 @@ class DeploymentLedger:
             raise
 
     def record_observation(self, request_id, observation_id, observation):
+        self._record_observation(request_id, observation_id, observation, check_remote=False)
+
+    def record_remote_observation(self, request_id, observation_id, observation):
+        """要求の現在の識別情報に一致する remote 観測を保存する。"""
+        self._record_observation(request_id, observation_id, observation, check_remote=True)
+
+    def _record_observation(self, request_id, observation_id, observation, *, check_remote):
         _identifier(observation_id, "observation_id")
         if not isinstance(observation, dict) or not observation:
             raise ValueError("observation must be a non-empty object")
         encoded = _json(observation)
         self.connection.execute("BEGIN IMMEDIATE")
         try:
-            state = self.connection.execute("SELECT state FROM deployment_requests WHERE request_id = ?", (request_id,)).fetchone()
-            if state is None or state[0] not in ("sending", "unknown", "tracking"):
+            request = self.connection.execute(
+                "SELECT state, model_id, round_number, remote_id, spec FROM deployment_requests WHERE request_id = ?", (request_id,)
+            ).fetchone()
+            if request is None or request[0] not in ("sending", "unknown", "tracking"):
                 raise ValueError("request is not ready for remote observations")
+            if check_remote:
+                _, model_id, round_number, remote_id, raw_spec = request
+                spec = json.loads(raw_spec)
+                if not isinstance(spec, dict) or spec.get("remote_kind") not in ("upload", "submission"):
+                    raise ValueError("deployment request has no supported remote kind")
+                expected = {"version": "deployment-remote-v1", "model_id": model_id, "round_number": round_number,
+                            "remote_id": remote_id, "kind": spec["remote_kind"], "expected_tickers": spec.get("expected_tickers")}
+                payload = json.loads(encoded)
+                for name, value in expected.items():
+                    if name not in payload or _json(payload[name]) != _json(value):
+                        raise ValueError(f"remote observation {name} differs from the request")
             existing = self.connection.execute(
                 "SELECT request_id, observation FROM deployment_observations WHERE observation_id = ?", (observation_id,)
             ).fetchone()

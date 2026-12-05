@@ -101,6 +101,8 @@ Holdoutはfeature-only inferenceとtrusted scorerを分ける。scorerは生成P
 
 ローカルでホスト環境のCPU/RAM/時間・ネットワーク条件に合わせた推論を検証する。具体的な制約は [Numerai接続](numerai-integration.md) の一次資料を実行時にも再確認する。
 
+既知の遠隔IDがある要求では、提出IDまたはアップロード・実行トリガー・提出の関係を対象ラウンドで再照合できる。読み取りの観測は送信状態を変えずに台帳へ残す。[遠隔IDからの再照合](../.agent/numerai-remote-reconciliation.md)
+
 upload IDを完了証明にせず、受理、validation、割当、対象roundのvalid submissionを追跡する。timeout後はremote状態を照合してから再送する。同じモデル枠・roundへの提出担当を一つにする。
 
 初期はステークなしの観察を提案する。提出・実行の障害と、成熟後のモデル成績を別の監視として扱い、暫定scoreだけで短期にモデルを切り替えない。

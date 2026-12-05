@@ -41,8 +41,13 @@ class DeploymentLedgerTests(unittest.TestCase):
         holdout.finish(self.query, policy, review, metrics)
         self.ledger = SyntheticDeploymentLedger(self.registry)
 
-    def prepare(self, request_id="request"):
-        self.ledger.prepare(request_id, "model", 1413, self.candidate, self.query, "d" * 64, {"runtime": "v1"})
+    def prepare(self, request_id="request", *, spec=None):
+        self.ledger.prepare(request_id, "model", 1413, self.candidate, self.query, "d" * 64,
+                            {"runtime": "v1"} if spec is None else spec)
+
+    def remote_observation(self, kind, remote_id, expected_tickers):
+        return {"version": "deployment-remote-v1", "model_id": "model", "round_number": 1413,
+                "remote_id": remote_id, "kind": kind, "expected_tickers": expected_tickers, "remote_status": "observed"}
 
     def test_unknown_send_cannot_be_reclaimed_and_remote_can_be_reconciled(self):
         self.prepare()
@@ -70,6 +75,53 @@ class DeploymentLedgerTests(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             self.assertEqual(sorted(executor.map(claim, range(2))), [False, True])
+
+    def test_remote_observation_matches_request_and_keeps_exact_retries_idempotent(self):
+        self.prepare(spec={"remote_kind": "upload", "expected_tickers": 20})
+        observed = self.remote_observation("upload", "remote-1", 20)
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            self.ledger.record_remote_observation("request", "obs", observed)
+        self.ledger.claim_send("request")
+        self.ledger.record_remote_id("request", "remote-1")
+        request = self.ledger.get_request("request")
+        mismatches = (("version", "deployment-remote-v2"), ("model_id", "different-model"),
+                      ("round_number", 1414), ("round_number", 1413.0), ("remote_id", "different-upload"),
+                      ("kind", "submission"), ("expected_tickers", 21))
+        for field, value in mismatches:
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                self.ledger.record_remote_observation("request", "obs", dict(observed, **{field: value}))
+        self.assertEqual(self.ledger.observations("request"), [])
+
+        self.ledger.record_remote_observation("request", "obs", observed)
+        first = self.ledger.observations("request")
+        self.ledger.record_remote_observation("request", "obs", observed)
+        self.assertEqual(self.ledger.observations("request"), first)
+        self.assertEqual(first[0]["observation"], observed)
+        with self.assertRaisesRegex(ValueError, "observation ID already has different content"):
+            self.ledger.record_remote_observation("request", "obs", dict(observed, remote_status="changed"))
+        self.assertEqual(self.ledger.get_request("request"), request)
+        self.assertEqual(self.ledger.observations("request"), first)
+
+    def test_remote_observation_cannot_bind_id_and_rejects_stale_null_id(self):
+        self.prepare(spec={"remote_kind": "submission"})
+        self.ledger.claim_send("request")
+        unbound = self.remote_observation("submission", None, None)
+        self.ledger.record_remote_observation("request", "sending-obs", unbound)
+        self.ledger.mark_unknown("request")
+        self.ledger.record_remote_observation("request", "unknown-obs", unbound)
+        with self.assertRaisesRegex(ValueError, "remote_id"):
+            self.ledger.record_remote_observation("request", "cannot-bind", dict(unbound, remote_id="remote-1"))
+        request = self.ledger.get_request("request")
+        self.assertEqual(request["state"], "unknown")
+        self.assertIsNone(request["remote_id"])
+
+        self.ledger.record_remote_id("request", "remote-1")
+        for observation_id in ("unknown-obs", "stale-obs"):
+            with self.subTest(observation_id=observation_id), self.assertRaisesRegex(ValueError, "remote_id"):
+                self.ledger.record_remote_observation("request", observation_id, unbound)
+        self.ledger.record_remote_observation("request", "tracking-obs", dict(unbound, remote_id="remote-1"))
+        self.assertEqual([row["observation_id"] for row in self.ledger.observations("request")],
+                         ["sending-obs", "unknown-obs", "tracking-obs"])
 
     def test_unpassed_candidate_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "passed holdout"):

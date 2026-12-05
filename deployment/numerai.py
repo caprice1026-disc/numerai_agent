@@ -1,4 +1,7 @@
-"""Numerai model uploadとsubmissionの読み取り状態を取得する。"""
+"""Numerai model uploadとsubmissionの読み取り状態を取得する。
+
+関連付けに使えるスキーマ項目も取得する。実際に観測できる関連は応答内容に従う。
+"""
 
 
 QUERY = """
@@ -6,9 +9,11 @@ query ($model: ID!) {
   computePickles(modelId: $model, unassigned: false) {
     id modelId validationStatus diagnosticsStatus triggerStatus assignedModelSlots
     dataVersionId dockerImageId insertedAt updatedAt
+    triggers { id computePickleUploadId roundId submissionId status }
   }
   submissions(modelId: $model) {
-    id selected tickersAcceptedCount tickersSubmittedCount insertedAt round { number }
+    id triggerId selected tickersAcceptedCount tickersSubmittedCount insertedAt
+    round { id number }
   }
 }
 """

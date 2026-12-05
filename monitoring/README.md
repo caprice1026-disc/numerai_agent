@@ -6,4 +6,6 @@
 
 実アカウントの読み取りは対象ラウンドに選択済み提出を観測しない状態で確認した。提出やスコアが存在する実応答、定期実行、通知は未検証または未実装。合成応答のテストは `python -m unittest discover -s tests -p test_live_monitor.py -v` で実行できる。
 
+個々の提出要求に対応する観測には、既知の遠隔IDとラウンドを確認する機能を使う。[遠隔IDからの再照合](../.agent/numerai-remote-reconciliation.md)
+
 [設計文書](../docs/numerai-integration.md)を参照。
