@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 
 from meta_research import selection_run as runner
+from meta_research.evaluator_attestation import PROOF_FIELDS
 from meta_research.meter_isolation import ISOLATED_WORKSPACE, SOURCES, verify_boundary_record
 from meta_research.selection_context import initial_input_sha256, read_context
 from meta_research.selection_provider_audit import audit_provider
@@ -18,7 +19,19 @@ from orchestrator.session_log import _verify_log
 from registry.store import _json
 
 
-def _registered_stage(database, study_id, cases, context, report, stage):
+def _check_recorded_attestation(encoded):
+    attestation = json.loads(encoded)
+    if not isinstance(attestation, dict) or set(attestation) != {"proof", "signature"}:
+        raise ValueError("invalid recorded evaluator attestation")
+    proof, signature = attestation["proof"], attestation["signature"]
+    if (not isinstance(proof, dict) or set(proof) != PROOF_FIELDS or not all(_hash(value) for value in proof.values())
+            or not isinstance(signature, str) or len(signature) > 4096 or not signature.isascii()
+            or not signature.startswith("-----BEGIN SSH SIGNATURE-----\n")
+            or not signature.endswith("\n-----END SSH SIGNATURE-----")):
+        raise ValueError("invalid recorded evaluator attestation")
+
+
+def _registered_stage(database, study_id, cases, context, report, stage, *, allow_recorded):
     methods, conditions = runner._bindings(context)
     with closing(SuiteLedger(database, read_only=True)) as ledger:
         ledger.connection.execute("BEGIN")
@@ -32,14 +45,21 @@ def _registered_stage(database, study_id, cases, context, report, stage):
         stages = {name: (reserved, result, completed) for name, reserved, result, completed in ledger.connection.execute(
             "SELECT stage, reserved_at, result, completed_at FROM stages WHERE study_id=?", (study_id,))}
         expected_stages = {"selection"} if stage == "selection" else {"selection", "confirmation"}
-        if set(stages) != expected_stages or not stages[stage][0] or stages[stage][1:] != (None, None):
+        if set(stages) != expected_stages or not stages[stage][0]:
+            raise ValueError(f"audit requires a pending {stage} with the registered stage order")
+        result, completed = stages[stage][1:]
+        recorded = (result, completed) != (None, None)
+        if recorded and (not allow_recorded or plan["version"] != 2 or not completed or result is None
+                         or not isinstance(json.loads(result), dict)):
             raise ValueError(f"audit requires a pending {stage} with the registered stage order")
         attestations = {name: (challenge, proof) for name, challenge, proof in ledger.connection.execute(
             "SELECT stage, challenge, attestation FROM stage_attestations WHERE study_id=?", (study_id,))}
         if (plan["version"] == 1 and attestations) or (plan["version"] == 2 and (
                 set(attestations) != expected_stages or not all(_hash(record[0]) for record in attestations.values())
-                or attestations[stage][1] is not None)):
+                or (not recorded and attestations[stage][1] is not None))):
             raise ValueError(f"evaluator state differs from the pending {stage}")
+        if recorded and attestations[stage][1] is not None:
+            _check_recorded_attestation(attestations[stage][1])
         if stage == "confirmation":
             if plan["version"] != 2 or not all(stages["selection"]) or attestations["selection"][1] is None:
                 raise ValueError("confirmation audit requires a completed and attested selection")
@@ -128,8 +148,8 @@ def _observations(report, context, root, cases, answers, stage):
     return rows, totals, _digest(evidence)
 
 
-def audit_selection(database, study_id, selection, context, directory, *, stage="selection"):
-    """指定段階の証拠を再照合し、保護された本文を含まない集計を返す。"""
+def _reconcile(database, study_id, selection, context, directory, *, stage="selection", allow_recorded=False):
+    """同じ報告書から集計、予約情報、照合済みの試行記録を返す。"""
     if stage not in ("selection", "confirmation"):
         raise ValueError("unknown study stage")
     if not _hash(study_id) or not isinstance(context, dict) or not context.get("isolation_image"):
@@ -142,7 +162,8 @@ def audit_selection(database, study_id, selection, context, directory, *, stage=
                 or report["status"] != "observed" or report["usage_complete"] is not False or report["eligible"] is not False):
             raise ValueError(f"audit requires an observed {stage} report awaiting independent evaluation")
         cases, answers = runner._validated(selection)
-        confirmation_reserved = _registered_stage(database, study_id, cases, context, report, stage)
+        confirmation_reserved = _registered_stage(database, study_id, cases, context, report, stage,
+                                                    allow_recorded=allow_recorded)
         rows, totals, execution_sha256 = _observations(report, context, root, cases, answers, stage)
         arms = {method: f"{study_id}:{stage}:{method}" for method in runner.METHODS}
         provider = audit_provider(root / "provider.sqlite", study_id, arms, rows, model=context["model"],
@@ -156,14 +177,21 @@ def audit_selection(database, study_id, selection, context, directory, *, stage=
             raise ValueError(f"provider totals differ from the isolated {stage} report")
         for method, summary in provider.items():
             totals[method]["remaining_reservable"] = summary["remaining"]
-        return {"version": 1, "study_id": study_id, "stage": stage, "report_sha256": hashlib.sha256(raw).hexdigest(),
-                "context_sha256": _digest(context), "execution_sha256": execution_sha256,
-                "recorded_meter_backend": context["meter_backend"], "totals": totals,
-                "candidate_gain": totals["candidate"]["successes"] - totals["control"]["successes"],
-                "status": "reconciled", "usage_complete": False, "eligible": False,
-                "confirmation_reserved": confirmation_reserved}
+        summary = {"version": 1, "study_id": study_id, "stage": stage, "report_sha256": hashlib.sha256(raw).hexdigest(),
+                   "context_sha256": _digest(context), "execution_sha256": execution_sha256,
+                   "recorded_meter_backend": context["meter_backend"], "totals": totals,
+                   "candidate_gain": totals["candidate"]["successes"] - totals["control"]["successes"],
+                   "status": "reconciled", "usage_complete": False, "eligible": False,
+                   "confirmation_reserved": confirmation_reserved}
+        return summary, report["reservation"], rows
     except (OSError, sqlite3.Error, KeyError, IndexError, TypeError) as exc:
         raise ValueError("selection audit evidence could not be read") from exc
+
+
+def audit_selection(database, study_id, selection, context, directory, *, stage="selection"):
+    """未完了段階の証拠を再照合し、保護された本文を含まない集計を返す。"""
+    summary, _, _ = _reconcile(database, study_id, selection, context, directory, stage=stage)
+    return summary
 
 
 def main():

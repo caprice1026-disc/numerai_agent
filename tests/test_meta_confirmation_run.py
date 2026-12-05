@@ -1,8 +1,6 @@
 from contextlib import closing, redirect_stderr
-import hashlib
 import io
 import json
-import math
 import os
 from pathlib import Path
 import shutil
@@ -14,6 +12,7 @@ from unittest.mock import patch
 
 from meta_research import response_meter, selection_run as selection
 from meta_research.evaluator_attestation import NAMESPACE
+from meta_research.evaluator_review import prepare_evaluation, record_evaluation
 from meta_research.selection_audit import audit_selection
 from meta_research.suite_ledger import SuiteLedger, _cases, _digest, _exposure_keys
 from registry.store import _json
@@ -52,20 +51,31 @@ def confirmation_worker(request_file):
         selection._worker(request_file)
 
 
-def finish_fixture_selection(ledger, report):
-    reservation = report["reservation"]
-    # Complete only the synthetic evaluator's inputs from the reconciled fixture receipts.
-    arms = [
-        {"method_sha256": reservation["methods"][method], "conditions": reservation["conditions"],
-         "budget": reservation["budget"],
-         "observations": [{"task_id": row["task_id"], "seed": row["seed"], "success": row["success"],
-                           "llm_tokens": row["provider_usage"]["total_tokens"],
-                           "wall_seconds": math.ceil(row["wall_seconds"]), "trials": 1,
-                           "usage_complete": True, "constraint_violation": False}
-                          for row in report["observations"] if row["method"] == method]}
-        for method in ("control", "candidate")
-    ]
-    return ledger.finish(report["study_id"], "selection", *arms)
+def fixture_statements(report, directory):
+    # The fake provider is the source of these records for this integration test.
+    stage, study = report["stage"], report["study_id"]
+    usage = {"version": 1, "study_id": study, "stage": stage, "complete": True,
+             "responses": [{field: row["provider_usage"][field]
+                            for field in ("response_id", "input_tokens", "output_tokens", "total_tokens")}
+                           for row in report["observations"]]}
+    files = {name: directory.parent / f"{stage}-{name}.txt" for name in ("boundary", "independent_suite")}
+    files["usage"] = directory.parent / f"{stage}-usage.json"
+    files["usage"].write_text(_json(usage), encoding="utf-8")
+    files["boundary"].write_bytes(f"fixture Docker execution inspected for {study} {stage}\n".encode())
+    files["independent_suite"].write_bytes(f"fixture pack source commitments inspected for {study} {stage}\n".encode())
+    return files
+
+
+def sign(key, message):
+    signed = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", NAMESPACE],
+                            input=message, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10)
+    return signed.stdout.decode("ascii")
+
+
+def stage_record(ledger, study, stage):
+    return ledger.connection.execute(
+        "SELECT s.result, s.completed_at, a.attestation FROM stages s JOIN stage_attestations a "
+        "USING (study_id, stage) WHERE s.study_id=? AND s.stage=?", (study, stage)).fetchone()
 
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "local OpenSSH is needed to attest the fixture")
@@ -112,8 +122,10 @@ class ConfirmationRunTests(unittest.TestCase):
             audited = audit_selection(suite_path, study, selection_pack, context, selection_root)
             self.assertEqual(audited["candidate_gain"], 2)
             self.assertEqual(ledger._seen(), selection_sources)
-            result = finish_fixture_selection(ledger, selected)
-            self.assertEqual((result["control"]["success_count"], result["candidate"]["success_count"]), (0, 2))
+            selected_args = (suite_path, study, selection_pack, context, selection_root)
+            selected_inputs = {"stage": "selection", **fixture_statements(selected, selection_root)}
+            prepared = prepare_evaluation(*selected_args, **selected_inputs)
+            self.assertEqual(stage_record(ledger, study, "selection"), (None, None, None))
 
             opens = []
             real_open = Path.open
@@ -130,20 +142,20 @@ class ConfirmationRunTests(unittest.TestCase):
                 with patch.object(sys, "argv", argv), redirect_stderr(stderr), self.assertRaises(SystemExit) as refused:
                     selection.main()
                 self.assertEqual(refused.exception.code, 1)
-                self.assertRegex(stderr.getvalue(), "attestation|attested|signature")
+                self.assertRegex(stderr.getvalue(), "completed selection|attestation|attested|signature")
                 self.assertEqual(opens, [])
                 self.assertEqual(ledger._seen(), selection_sources)
                 self.assertFalse((root / "unsigned" / "provider.sqlite").exists())
 
-                proof = {"scoring_sha256": _digest(audited),
-                         "authoritative_usage_sha256": hashlib.sha256((selection_root / "provider.sqlite").read_bytes()).hexdigest(),
-                         "execution_boundary_sha256": audited["execution_sha256"],
-                         "independent_suite_sha256": selected["reservation"]["suite"]["data_sha256"]}
-                message = ledger.attestation_payload(study, "selection", proof)
-                signed = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", NAMESPACE],
-                                        input=message, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        check=True, timeout=10)
-                ledger.attest(study, "selection", proof, signed.stdout.decode("ascii"))
+                selection_signature = sign(key, prepared["message"])
+                self.assert_rejects_wrong_usage(ledger, selected_args, selected_inputs, selection_signature)
+                for name in ("boundary", "independent_suite"):
+                    with self.subTest(changed_statement=name):
+                        changed = selected_inputs[name].with_suffix(".changed.txt")
+                        changed.write_bytes(selected_inputs[name].read_bytes() + b"fixture statement amendment\n")
+                        self.assert_rejects_signature(ledger, selected_args, {**selected_inputs, name: changed},
+                                                      selection_signature)
+                self.assert_records_evaluation(ledger, selected_args, selected_inputs, prepared, selection_signature)
 
                 with patch.dict(os.environ):
                     os.environ.pop("NUMERAI_META_OPENAI_API_KEY")
@@ -159,9 +171,7 @@ class ConfirmationRunTests(unittest.TestCase):
                 self.assertEqual(opens, [sealed])
 
             self.assertEqual(ledger._seen(), selection_sources | confirmation_sources)
-            self.assertEqual(ledger.connection.execute(
-                "SELECT result, completed_at FROM stages WHERE study_id=? AND stage='confirmation'", (study,)
-            ).fetchall(), [(None, None)])
+            self.assertEqual(stage_record(ledger, study, "confirmation"), (None, None, None))
 
         self.assertEqual(confirmed["status"], "observed")
         self.assertEqual(confirmed["stage"], "confirmation")
@@ -186,3 +196,41 @@ class ConfirmationRunTests(unittest.TestCase):
         self.assertEqual(audited_confirmation["totals"]["control"]["trials"], 2)
         self.assertEqual(audited_confirmation["totals"]["candidate"]["trials"], 2)
         self.assertEqual(before, (suite_path.read_bytes(), provider_path.read_bytes()))
+
+        confirmed_args = (suite_path, study, confirmation_pack, context, confirmation_root)
+        confirmed_inputs = {"stage": "confirmation", **fixture_statements(confirmed, confirmation_root)}
+        prepared_confirmation = prepare_evaluation(*confirmed_args, **confirmed_inputs)
+        self.assertNotEqual(prepared["message"], prepared_confirmation["message"])
+        with closing(SuiteLedger(suite_path)) as ledger:
+            self.assert_rejects_signature(ledger, confirmed_args, confirmed_inputs, selection_signature)
+            confirmation_signature = sign(key, prepared_confirmation["message"])
+            self.assert_records_evaluation(ledger, confirmed_args, confirmed_inputs, prepared_confirmation,
+                                           confirmation_signature)
+
+    def assert_rejects_wrong_usage(self, ledger, args, inputs, signature):
+        usage = json.loads(inputs["usage"].read_bytes())
+        usage["responses"][0]["input_tokens"] += 1
+        usage["responses"][0]["total_tokens"] += 1
+        wrong = inputs["usage"].with_name("wrong-usage.json")
+        wrong.write_text(_json(usage), encoding="utf-8")
+        modified = {**inputs, "usage": wrong}
+        with self.assertRaisesRegex(ValueError, "usage|token"):
+            prepare_evaluation(*args, **modified)
+        with self.assertRaisesRegex(ValueError, "usage|token"):
+            record_evaluation(*args, signature, **modified)
+        self.assertEqual(stage_record(ledger, args[1], inputs["stage"]), (None, None, None))
+
+    def assert_rejects_signature(self, ledger, args, inputs, signature):
+        with self.assertRaisesRegex(ValueError, "signature"):
+            record_evaluation(*args, signature, **inputs)
+        self.assertEqual(stage_record(ledger, args[1], inputs["stage"]), (None, None, None))
+
+    def assert_records_evaluation(self, ledger, args, inputs, prepared, signature):
+        result = record_evaluation(*args, signature, **inputs)
+        self.assertEqual(result, prepared["comparison"])
+        self.assertEqual((result["control"]["success_count"], result["candidate"]["success_count"]), (0, 2))
+        self.assertEqual((result["control"]["usage"]["llm_tokens"], result["candidate"]["usage"]["llm_tokens"]), (88, 88))
+        saved, completed, attestation = stage_record(ledger, args[1], inputs["stage"])
+        self.assertEqual(json.loads(saved), result)
+        self.assertTrue(completed)
+        self.assertEqual(json.loads(attestation)["proof"], prepared["proof"])

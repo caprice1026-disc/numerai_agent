@@ -33,7 +33,9 @@
 
 推薦候補を確認する計画には `evaluation` を追加し、`public_key` に署名用Ed25519公開鍵の先頭２項目、`minimum_candidate_gain` に対照より多く正答すべき件数を指定する。選択ランナーから登録する場合は、認証付きの隔離構成と `register` の `--evaluation <policy.json>` を使う。[隔離した選択ランナー](meta-isolated-selection.md)
 
-評価者は保存された選択結果と照合する資料を読み、`proof.json` に各資料の SHA-256 を指定する。キーは `scoring_sha256`、`authoritative_usage_sha256`、`execution_boundary_sha256`、`independent_suite_sha256`。次の各操作は評価側の台帳と秘密鍵を使う。
+隔離比較の評価者は、保存された記録と独立に確認した使用量から署名用資料を作り、結果と署名を一括して記録できる。[評価者による正式記録](meta-evaluator-review.md)
+
+既に結果を `finish` で記録した比較では、評価者は `proof.json` に各資料の SHA-256 を指定できる。キーは `scoring_sha256`、`authoritative_usage_sha256`、`execution_boundary_sha256`、`independent_suite_sha256`。次の各操作は評価側の台帳と秘密鍵を使う。
 
     python -m meta_research.suite_ledger <台帳> prepare-attestation <研究ID> selection <proof.json> <selection-payload.json>
     ssh-keygen -Y sign -f <評価側の署名鍵> -n numerai-agent-evaluation-attestation-v1 <selection-payload.json>

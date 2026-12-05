@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -114,7 +115,9 @@ class EvaluatorAttestationTests(SuiteLedgerFixture):
         return key
 
     def _signed(self, study, stage, *, key=None):
-        message = self.ledger.attestation_payload(study, stage, self.proof)
+        return self._sign(self.ledger.attestation_payload(study, stage, self.proof), key=key)
+
+    def _sign(self, message, *, key=None):
         result = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key or self.key), "-n", NAMESPACE],
                                 input=message, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10)
         return result.stdout.decode("ascii")
@@ -246,6 +249,72 @@ class EvaluatorAttestationTests(SuiteLedgerFixture):
             self.ledger.attest(different_study, "selection", self.proof, signature)
         self.assertEqual(self.ledger.connection.execute("SELECT COUNT(*) FROM stages WHERE stage='confirmation'").fetchone(), (0,))
         self.assertEqual(self.ledger.connection.execute("SELECT COUNT(attestation) FROM stage_attestations").fetchone(), (0,))
+
+    def _stored_evaluation(self, study):
+        return self.ledger.connection.execute(
+            "SELECT s.result, s.completed_at, a.attestation FROM stages s JOIN stage_attestations a USING (study_id, stage) "
+            "WHERE study_id=? AND stage='selection'", (study,)).fetchone()
+
+    def test_record_evaluation_commits_comparison_and_attestation_and_allows_retry(self):
+        study = self.ledger.register(**self.plan)
+        control, candidate = self._arms(self.ledger.reserve(study, "selection", self.plan["selection"]))
+        control["observations"][0]["success"] = False
+        with self.assertRaisesRegex(ValueError, "requires a completed stage result"):
+            self.ledger.attestation_payload(study, "selection", self.proof)
+        message = self.ledger.evaluation_payload(study, "selection", control, candidate, self.proof)
+        self.assertEqual(self._stored_evaluation(study), (None, None, None))
+        signature = self._sign(message)
+        result = self.ledger.record_evaluation(study, "selection", control, candidate, self.proof, signature)
+        stored = self._stored_evaluation(study)
+        self.assertTrue(all(value is not None for value in stored))
+        self.assertEqual((result["control"]["success_count"], result["candidate"]["success_count"]), (1, 2))
+        self.assertEqual(message, self.ledger.attestation_payload(study, "selection", self.proof))
+        self.assertEqual(result, self.ledger.record_evaluation(study, "selection", control, candidate, self.proof, signature))
+        self.assertEqual(self._stored_evaluation(study), stored)
+
+        with self.assertRaisesRegex(ValueError, "requires a reserved stage"):
+            self.ledger.evaluation_payload(study, "confirmation", control, candidate, self.proof)
+        with self.assertRaisesRegex(ValueError, "requires a reserved stage"):
+            self.ledger.record_evaluation(study, "confirmation", control, candidate, self.proof, signature)
+        reservation = self.ledger.reserve(study, "confirmation", self.plan["confirmation"])
+        confirmation_arms = self._arms(reservation)
+        message = self.ledger.evaluation_payload(study, "confirmation", *confirmation_arms, self.proof)
+        confirmation = self.ledger.record_evaluation(study, "confirmation", *confirmation_arms, self.proof, self._sign(message))
+        self.assertEqual(confirmation["suite_sha256"], reservation["conditions"]["suite"])
+
+    def test_record_evaluation_refuses_invalid_signature_and_replacement(self):
+        study = self.ledger.register(**self.plan)
+        control, candidate = self._arms(self.ledger.reserve(study, "selection", self.plan["selection"]))
+        message = self.ledger.evaluation_payload(study, "selection", control, candidate, self.proof)
+        wrong_signature = self._sign(message, key=self._key("other-evaluator"))
+        with self.assertRaisesRegex(ValueError, "could not be verified"):
+            self.ledger.record_evaluation(study, "selection", control, candidate, self.proof, wrong_signature)
+        self.assertEqual(self._stored_evaluation(study), (None, None, None))
+        signature = self._sign(message)
+        self.ledger.record_evaluation(study, "selection", control, candidate, self.proof, signature)
+        stored = self._stored_evaluation(study)
+
+        alternate_proof = dict(self.proof, scoring_sha256="a" * 64)
+        alternate_message = self.ledger.evaluation_payload(study, "selection", control, candidate, alternate_proof)
+        with self.assertRaisesRegex(ValueError, "stored evaluator attestation cannot be replaced"):
+            self.ledger.record_evaluation(study, "selection", control, candidate, alternate_proof, self._sign(alternate_message))
+        candidate["observations"][0]["success"] = False
+        with self.assertRaisesRegex(ValueError, "finished stage result cannot be replaced"):
+            self.ledger.record_evaluation(study, "selection", control, candidate, self.proof, signature)
+        self.assertEqual(self._stored_evaluation(study), stored)
+
+    def test_record_evaluation_rolls_back_attestation_if_result_write_fails(self):
+        study = self.ledger.register(**self.plan)
+        control, candidate = self._arms(self.ledger.reserve(study, "selection", self.plan["selection"]))
+        signature = self._sign(self.ledger.evaluation_payload(study, "selection", control, candidate, self.proof))
+        self.ledger.connection.execute("""
+            CREATE TEMP TRIGGER reject_result BEFORE UPDATE OF result ON stages BEGIN
+                SELECT RAISE(ABORT, 'test result write failure');
+            END
+        """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "test result write failure"):
+            self.ledger.record_evaluation(study, "selection", control, candidate, self.proof, signature)
+        self.assertEqual(self._stored_evaluation(study), (None, None, None))
 
     def test_signed_selection_still_requires_minimum_gain(self):
         study = self.ledger.register(**self.plan)

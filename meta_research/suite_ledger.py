@@ -50,6 +50,18 @@ def _reservation(plan, entry):
             "methods": plan["methods"], "budget": plan["budget"]}
 
 
+def _comparison(plan, entry, control, candidate, previous):
+    reservation = _reservation(plan, entry)
+    for name, arm in (("control", control), ("candidate", candidate)):
+        if (not isinstance(arm, dict) or arm.get("conditions") != reservation["conditions"]
+                or arm.get("budget") != reservation["budget"] or arm.get("method_sha256") != reservation["methods"][name]):
+            raise ValueError("arm differs from registered study")
+    result = shadow.compare(reservation["suite"], control, candidate)
+    if previous is not None and previous != _json(result):
+        raise ValueError("finished stage result cannot be replaced")
+    return result
+
+
 class SuiteLedger:
     """この SQLite を正本として、同じ課題と資料の再利用を拒否する。"""
 
@@ -212,29 +224,25 @@ class SuiteLedger:
             previous = self.connection.execute("SELECT result FROM stages WHERE study_id=? AND stage=?", (study_id, stage)).fetchone()
             if previous is None:
                 raise ValueError("stage was not reserved")
-            suite = entry["suite"]
-            conditions = {**plan["conditions"], "suite": shadow.suite_hash(suite), "data": suite["data_sha256"]}
-            for name, arm in (("control", control), ("candidate", candidate)):
-                if (not isinstance(arm, dict) or arm.get("conditions") != conditions or arm.get("budget") != plan["budget"]
-                        or arm.get("method_sha256") != plan["methods"][name]):
-                    raise ValueError("arm differs from registered study")
-            result = shadow.compare(suite, control, candidate)
-            encoded = _json(result)
+            result = _comparison(plan, entry, control, candidate, previous[0])
             if previous[0] is None:
-                self.connection.execute("UPDATE stages SET result=?, completed_at=? WHERE study_id=? AND stage=?",
-                                        (encoded, _now(), study_id, stage))
-            elif previous[0] != encoded:
-                raise ValueError("finished stage result cannot be replaced")
+                self._store_stage_result(study_id, stage, result)
             return result
 
-    def _attestation_state(self, study_id, stage):
+    def _store_stage_result(self, study_id, stage, result):
+        self.connection.execute("UPDATE stages SET result=?, completed_at=? WHERE study_id=? AND stage=?",
+                                (_json(result), _now(), study_id, stage))
+
+    def _attestation_state(self, study_id, stage, *, allow_unfinished=False):
         plan, _ = self._plan(study_id, stage)
         if plan["version"] != 2 or "evaluation" not in plan:
             raise ValueError("study has no preregistered evaluator attestation policy")
         row = self.connection.execute(
             "SELECT a.challenge, s.result, a.attestation FROM stage_attestations a JOIN stages s USING (study_id, stage) "
             "WHERE a.study_id=? AND a.stage=?", (study_id, stage)).fetchone()
-        if row is None or row[1] is None:
+        if allow_unfinished and row is None:
+            raise ValueError("evaluator attestation requires a reserved stage")
+        if row is None or (row[1] is None and not allow_unfinished):
             raise ValueError("evaluator attestation requires a completed stage result")
         return plan["evaluation"], row
 
@@ -242,22 +250,51 @@ class SuiteLedger:
         _, (challenge, result, _) = self._attestation_state(study_id, stage)
         return evaluator_attestation.payload(study_id, stage, challenge, _digest(json.loads(result)), proof)
 
+    def _prepare_evaluation(self, study_id, stage, control, candidate, proof):
+        plan, entry = self._plan(study_id, stage)
+        evaluation, state = self._attestation_state(study_id, stage, allow_unfinished=True)
+        challenge, previous_result, _ = state
+        result = _comparison(plan, entry, control, candidate, previous_result)
+        message = evaluator_attestation.payload(study_id, stage, challenge, _digest(result), proof)
+        return result, message, evaluation, state
+
+    def evaluation_payload(self, study_id, stage, control, candidate, proof):
+        """予約済みの比較結果を計算し、独立評価者に渡す署名対象を返す。"""
+        _, message, _, _ = self._prepare_evaluation(study_id, stage, control, candidate, proof)
+        return message
+
+    def record_evaluation(self, study_id, stage, control, candidate, proof, signature):
+        """署名を検証し、同じトランザクションで比較結果と評価証明を保存する。"""
+        if not isinstance(signature, str):
+            raise ValueError("invalid evaluator signature encoding")
+        with self._write():
+            result, message, evaluation, (_, previous_result, previous_attestation) = self._prepare_evaluation(
+                study_id, stage, control, candidate, proof)
+            self._record_attestation(study_id, stage, evaluation, message, proof, signature, previous_attestation)
+            if previous_result is None:
+                self._store_stage_result(study_id, stage, result)
+            return result
+
     def attest(self, study_id, stage, proof, signature):
         if not isinstance(signature, str):
             raise ValueError("invalid evaluator signature encoding")
         with self._write():
             evaluation, (challenge, result, previous) = self._attestation_state(study_id, stage)
             message = evaluator_attestation.payload(study_id, stage, challenge, _digest(json.loads(result)), proof)
-            signature = signature.replace("\r\n", "\n").strip()
-            evaluator_attestation.verify(evaluation["public_key"], message, signature)
-            attestation = {"proof": proof, "signature": signature}
-            encoded = _json(attestation)
-            if previous is None:
-                self.connection.execute("UPDATE stage_attestations SET attestation=? WHERE study_id=? AND stage=?",
-                                        (encoded, study_id, stage))
-            elif previous != encoded:
-                raise ValueError("stored evaluator attestation cannot be replaced")
+            attestation = self._record_attestation(study_id, stage, evaluation, message, proof, signature, previous)
             return {"attestation_sha256": _digest(attestation)}
+
+    def _record_attestation(self, study_id, stage, evaluation, message, proof, signature, previous):
+        signature = signature.replace("\r\n", "\n").strip()
+        evaluator_attestation.verify(evaluation["public_key"], message, signature)
+        attestation = {"proof": proof, "signature": signature}
+        encoded = _json(attestation)
+        if previous is None:
+            self.connection.execute("UPDATE stage_attestations SET attestation=? WHERE study_id=? AND stage=?",
+                                    (encoded, study_id, stage))
+        elif previous != encoded:
+            raise ValueError("stored evaluator attestation cannot be replaced")
+        return attestation
 
 
 def _read(path):
