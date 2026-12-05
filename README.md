@@ -69,7 +69,7 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 
 固定候補を使い、受付中の公開ラウンドの予測をローカルに保存し、候補・入力・予測を記録と照合できるようにした。ラウンド確定後の単日採点は、対象日と全銘柄の検証ラベルがそろう場合に実行する。手順は [予測の保存](.agent/prospective-live.md) と [確定後の採点](.agent/prospective-corr.md) を参照。
 
-段階8では、合成課題と既露出の実研究記録で２つの研究手順を独立したCodex sessionで予備比較した。正式比較には使用量の完全性と未使用の独立suiteの検証が残っている。詳細は [.agent/meta-shadow-probe.md](.agent/meta-shadow-probe.md) と [.agent/meta-real-case-shadow.md](.agent/meta-real-case-shadow.md) を参照。
+段階8では、合成課題と既露出の実研究記録で２つの研究手順を予備比較した。さらに選択・確認課題を台帳に事前登録し、新しい合成選択課題を両手順の別々のCodex sessionで実行した。完全な使用量の照合が残っており、確認課題は未予約。独立suiteとしての有効性も検証が必要である。実行手順と結果は [選択課題の実行](.agent/meta-suite-selection-run.md)、初回比較は [合成課題](.agent/meta-shadow-probe.md) と [既露出の実研究記録](.agent/meta-real-case-shadow.md) を参照。
 
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。
 
