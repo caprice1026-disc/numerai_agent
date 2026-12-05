@@ -47,6 +47,7 @@ class GenerationSlot:
     prompt: str
     schema: dict
     deadline: float
+    wire_sha256: str | None = None
 
     def require_time(self):
         if time.monotonic() >= self.deadline:
@@ -60,6 +61,8 @@ class GenerationSlot:
         if (prompts.count(self.prompt) != 1 or not isinstance(output_format, dict) or output_format.get("type") != "json_schema"
                 or output_format.get("strict") is not True or output_format.get("schema") != self.schema):
             raise BudgetRefused("generation differs from the registered prompt or schema")
+        if self.wire_sha256 is not None and hashlib.sha256(_json(payload).encode()).hexdigest() != self.wire_sha256:
+            raise BudgetRefused("generation differs from the frozen provider input")
 
 
 def _payload(body, model, cap):
