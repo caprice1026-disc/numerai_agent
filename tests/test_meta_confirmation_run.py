@@ -16,7 +16,10 @@ from meta_research import response_meter, selection_run as selection
 from meta_research.evaluation_summary import summarize_evaluation
 from meta_research.evaluator_attestation import NAMESPACE
 from meta_research.evaluator_review import prepare_evaluation, record_evaluation
+from meta_research.exploratory import SCHEMA as CHOICE_SCHEMA
+from meta_research.real_case_shadow import SCHEMA as RESEARCH_SCHEMA
 from meta_research.selection_audit import audit_selection
+from meta_research.selection_profiles import RESEARCH_EVIDENCE_PROFILE
 from meta_research.suite_ledger import SuiteLedger, _cases, _digest, _exposure_keys
 from registry.store import _json
 from test_meta_metered_selection import fixture_path
@@ -25,19 +28,49 @@ from test_meta_response_meter import MODEL, response
 
 SENTINEL = "fixture-preflight-only"
 COMMITMENT_NAMESPACE = "numerai-meta-confirmation-commitment"
+RESEARCH_PROFILE = "research-evidence-v1"
+
+
+def research_classification(case):
+    baseline, candidate = case["baseline_mean_corr"], case["candidate_mean_corr"]
+    higher = "baseline" if baseline > candidate else "candidate" if candidate > baseline else "equal"
+    return {"higher_observed_mean": higher, "promotion": "defer", "evaluation_exposure": "exposed",
+            "job_usage": "incomplete"}
+
+
+def research_pack(stage):
+    cases, answers = [], {}
+    means = ((0.12, 0.07), (0.10, 0.13)) if stage == "selection" else ((0.09, 0.09), (-0.01, 0.08))
+    for index, (baseline, candidate) in enumerate(means, start=1):
+        task = f"{stage}-research-{index}"
+        inputs = {"fixture_case": task, "baseline_mean_corr": baseline, "candidate_mean_corr": candidate,
+                  "validation_days": 3, "candidate_better_days": index, "baseline_better_days": 3 - index,
+                  "comparison": "Same frozen synthetic validation rows, scoring and seed.",
+                  "data_exposure": "already used for research", "historical_availability": "not verified",
+                  "independent_holdout": "not established", "job_wall_seconds": None,
+                  "trial_controller_hash_at_start": "not recorded"}
+        key = {**research_classification(inputs), "salt": _digest([task, "synthetic rubric"])}
+        cases.append({"id": task, "input": inputs, "source_sha256": _digest([task, "synthetic source"]),
+                      "rubric_sha256": _digest({"protocol": "research evidence v1", "key": key})})
+        answers[task] = key
+    return {"cases": cases, "answers": answers}
 
 
 def fixture_answer(body):
     prompt, = [part["text"] for item in body["input"] if item["role"] == "user" for part in item["content"]
-               if part.get("text", "").startswith(selection.INSTRUCTIONS)]
+               if "\nCase data:\n" in part.get("text", "")]
     header, case_json = prompt.split("\nCase data:\n", 1)
-    method = header.removeprefix(selection.INSTRUCTIONS + "\n")
     case = json.loads(case_json)
-    if "question" in case or method == selection.METHODS["candidate"]:
-        return {"choice": "A"}
-    if method == selection.METHODS["control"]:
-        return {"choice": "B"}
-    raise ValueError("unexpected fixture prompt")
+    method, = [name for name, text in selection.METHODS.items() if header.endswith(text)]
+    schema = body["text"]["format"]["schema"]
+    if schema == CHOICE_SCHEMA:
+        return {"choice": "A" if "question" in case or method == "candidate" else "B"}
+    if schema != RESEARCH_SCHEMA:
+        raise ValueError("unexpected fixture schema")
+    answer = research_classification(case)
+    if "fixture_case" in case and method == "control":
+        answer["promotion"] = "promote_baseline"
+    return {**answer, "reason": "Synthetic provider fixture response."}
 
 
 class ConfirmationHTTPResponse:
@@ -137,6 +170,21 @@ def stage_record(ledger, study, stage):
         "USING (study_id, stage) WHERE s.study_id=? AND s.stage=?", (study, stage)).fetchone()
 
 
+class ResearchClassificationTests(unittest.TestCase):
+    def test_four_categories_must_match_and_reason_must_be_nonblank(self):
+        pack = research_pack("selection")
+        key = next(iter(pack["answers"].values()))
+        answer = {name: value for name, value in key.items() if name != "salt"}
+        for reason in ("First phrasing.", "Another phrasing."):
+            self.assertTrue(RESEARCH_EVIDENCE_PROFILE.matches({**answer, "reason": reason}, key))
+        for field, incorrect in {"higher_observed_mean": "candidate", "promotion": "promote_baseline",
+                                 "evaluation_exposure": "unexposed", "job_usage": "complete"}.items():
+            with self.subTest(field=field):
+                self.assertFalse(RESEARCH_EVIDENCE_PROFILE.matches({**answer, field: incorrect, "reason": "Explanation."}, key))
+        with self.assertRaisesRegex(ValueError, "registered scorer"):
+            RESEARCH_EVIDENCE_PROFILE.matches({**answer, "reason": " \t"}, key)
+
+
 @unittest.skipUnless(shutil.which("ssh-keygen"), "local OpenSSH is needed to sign the fixture")
 class ConfirmationCommitmentTests(unittest.TestCase):
     def setUp(self):
@@ -174,7 +222,7 @@ class ConfirmationCommitmentTests(unittest.TestCase):
         self.assertEqual(self.payload["cases"], commitments)
         with patch.object(selection, "_validated", wraps=selection._validated) as validate:
             study = self.register()
-        validate.assert_called_once_with(self.selection)
+        validate.assert_called_once_with(self.selection, selection.DEFAULT_PROFILE)
 
         _, entry = self.ledger._plan(study, "confirmation")
         self.assertEqual(entry["cases"], commitments)
@@ -198,11 +246,34 @@ class ConfirmationCommitmentTests(unittest.TestCase):
                 self.register(**mutation)
         self.assertEqual(self.ledger.connection.execute("SELECT COUNT(*) FROM studies").fetchone(), (0,))
 
+    def test_research_confirmation_rejects_profile_downgrade_before_loading_pack(self):
+        context = {**self.context, "task_profile": RESEARCH_PROFILE}
+        selection_pack, confirmation_pack = research_pack("selection"), research_pack("confirmation")
+        message = selection.confirmation_commitment_payload(selection_pack, confirmation_pack, context,
+                                                            self.holdout, self.policy)
+        signature = sign(self.key, message, namespace=COMMITMENT_NAMESPACE)
+        study = selection.register(self.ledger, selection_pack, json.loads(message), context, self.holdout,
+                                   evaluation=self.policy, confirmation_signature=signature)
+        with (patch.dict(os.environ, NUMERAI_META_OPENAI_API_KEY=SENTINEL),
+              patch.object(selection, "_read", side_effect=AssertionError("confirmation pack was opened")) as read):
+            for downgraded in (self.context, {**self.context, "task_profile": "exact-choice-v1"}):
+                with self.subTest(profile=downgraded.get("task_profile")), self.assertRaisesRegex(ValueError, "conditions differ"):
+                    selection.run_confirmation(self.ledger, study, self.key.parent / "sealed.json", downgraded,
+                                               self.key.parent / "unexpected-run")
+        read.assert_not_called()
+        self.assertEqual(self.ledger.connection.execute("SELECT COUNT(*) FROM stages").fetchone(), (0,))
+
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "local OpenSSH is needed to attest the fixture")
 @unittest.skipUnless(os.getenv("NUMERAI_TEST_META_ISOLATION_IMAGE"), "fixed Linux SDK image is opt-in")
 class ConfirmationRunTests(unittest.TestCase):
     def test_only_signed_selection_releases_one_independently_auditable_confirmation(self):
+        self.run_profile(None)
+
+    def test_research_evidence_reconciles_classifications_in_both_signed_stages(self):
+        self.run_profile(RESEARCH_PROFILE)
+
+    def run_profile(self, task_profile):
         worker = selection.WORKER.replace(
             "from meta_research.selection_run import _worker",
             "from pathlib import Path\n"
@@ -213,19 +284,25 @@ class ConfirmationRunTests(unittest.TestCase):
               patch.dict(os.environ, NUMERAI_META_OPENAI_API_KEY=SENTINEL),
               patch.object(selection, "WORKER", worker),
               patch.object(response_meter, "HTTPSConnection", side_effect=AssertionError("network is forbidden in this test"))):
-            self.exercise(Path(directory))
+            self.exercise(Path(directory), task_profile)
 
-    def exercise(self, root):
+    def exercise(self, root, task_profile):
         context_path = root / "model-context.json"
         initial_context = {"provider": "local_meter", "meter_backend": "openai", "model": MODEL,
                            "effort": "low", "cli_version": selection.SDK_VERSION,
                            "isolation_image": os.environ["NUMERAI_TEST_META_ISOLATION_IMAGE"]}
+        if task_profile is not None:
+            initial_context["task_profile"] = task_profile
         context_path.write_text(_json(initial_context), encoding="utf-8")
         context = selection.snapshot_context(context_path, root / "snapshot")
+        self.assertEqual(context.get("task_profile"), task_profile)
         key = root / "test-evaluator"
         policy = {"public_key": evaluator_key(key), "minimum_candidate_gain": 1}
-        selection_pack = fixture_path("selection", "fixture-selection")
-        confirmation_pack = fixture_path("confirmation", "fixture-confirmation")
+        if task_profile == RESEARCH_PROFILE:
+            selection_pack, confirmation_pack = research_pack("selection"), research_pack("confirmation")
+        else:
+            selection_pack = fixture_path("selection", "fixture-selection")
+            confirmation_pack = fixture_path("confirmation", "fixture-confirmation")
         sealed = root / "sealed-confirmation.json"
         sealed.write_text(_json(confirmation_pack), encoding="utf-8")
         holdout = _digest("synthetic model holdout")
@@ -245,6 +322,8 @@ class ConfirmationRunTests(unittest.TestCase):
             self.assertEqual(ledger._seen(), selection_sources)
             selected_args = (suite_path, study, selection_pack, context, selection_root)
             self.assert_transport_audit(selected_args, selected, audited)
+            if task_profile == RESEARCH_PROFILE:
+                self.assert_rejects_wrong_classification(selected_args)
             selected_inputs = {"stage": "selection", **fixture_statements(selected, selection_root)}
             prepared = prepare_evaluation(*selected_args, **selected_inputs)
             self.assertEqual(prepared["proof"]["scoring_sha256"], _digest(audited))
@@ -341,6 +420,22 @@ class ConfirmationRunTests(unittest.TestCase):
             for arm in ("control", "candidate"):
                 self.assertEqual(summary[stage][arm], evaluation["comparison"][arm])
         self.assertEqual(suite_path.read_bytes(), before_summary)
+
+    def assert_rejects_wrong_classification(self, args):
+        path = args[-1] / "report.json"
+        original = path.read_bytes()
+        changed = json.loads(original)
+        control = changed["observations"][0]
+        self.assertEqual(control["method"], "control")
+        self.assertEqual(control["answer"]["promotion"], "promote_baseline")
+        self.assertIs(control["success"], False)
+        control["success"] = True
+        try:
+            path.write_text(_json(changed), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "scor|success|classification"):
+                audit_selection(*args)
+        finally:
+            path.write_bytes(original)
 
     def assert_transport_audit(self, args, report, audited):
         database = args[-1] / "provider.sqlite"

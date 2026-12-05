@@ -73,11 +73,11 @@ def _registered_stage(database, study_id, cases, context, report, stage, *, allo
         return "confirmation" in stages
 
 
-def _execution_record(row, context, workspace, prompt, answer):
+def _execution_record(row, context, workspace, prompt, answer, schema):
     if (row["container_exit_confirmed"] is not True or row["interfaces"] != ["lo"]
             or row["isolation_image"] != context["isolation_image"] or row["sdk_version"] != context["cli_version"]
             or any(row[key] != context[key] for key in runner.INPUT_FIELDS | runner.ISOLATION_FIELDS)
-            or row["request_sha256"] != _digest({"prompt": prompt, "schema": runner.SCHEMA})):
+            or row["request_sha256"] != _digest({"prompt": prompt, "schema": schema})):
         raise ValueError("trial differs from the registered isolated execution")
     sources = workspace / "sources"
     files = {path.relative_to(sources).as_posix() for path in sources.rglob("*") if path.is_file()}
@@ -107,6 +107,7 @@ def _execution_record(row, context, workspace, prompt, answer):
 
 def _observations(report, context, root, cases, answers, stage):
     rows = report["observations"]
+    profile = runner.get_profile(context)
     schedule = [("control", cases[0]), ("candidate", cases[0]), ("candidate", cases[1]), ("control", cases[1])]
     if not isinstance(rows, list) or len(rows) != len(schedule):
         raise ValueError(f"{stage} report does not contain the complete paired trials")
@@ -123,16 +124,14 @@ def _observations(report, context, root, cases, answers, stage):
         threads.add(row["thread_id"])
         turns.add(row["turn_id"])
         answer = row["answer"]
-        if (not isinstance(answer, dict) or set(answer) != {"choice"}
-                or answer["choice"] not in runner.SCHEMA["properties"]["choice"]["enum"]):
-            raise ValueError("trial answer does not match the registered scorer")
-        success = answer["choice"] == answers[name]["choice"]
+        success = profile.matches(answer, answers[name])
         if row["success"] is not success or row["provider_usage"]["output_limit"] != runner.METER_OUTPUT_LIMIT:
             raise ValueError("reported scoring or output limit differs from the registered trial")
         elapsed = row["wall_seconds"]
         if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0:
             raise ValueError("trial elapsed time is unavailable")
-        execution = _execution_record(row, context, root / "workspaces" / str(index), runner._request(case, method), answer)
+        execution = _execution_record(row, context, root / "workspaces" / str(index), runner._request(case, method, profile),
+                                      answer, profile.schema)
         if any(record["session_log_sha256"] == execution["session_log_sha256"] for record in evidence):
             raise ValueError("trials share an archived SDK session")
         evidence.append(execution)
@@ -161,7 +160,7 @@ def _reconcile(database, study_id, selection, context, directory, *, stage="sele
         if (report["study_id"] != study_id or report.get("stage", "selection") != stage
                 or report["status"] != "observed" or report["usage_complete"] is not False or report["eligible"] is not False):
             raise ValueError(f"audit requires an observed {stage} report awaiting independent evaluation")
-        cases, answers = runner._validated(selection)
+        cases, answers = runner._validated(selection, runner.get_profile(context))
         confirmation_reserved = _registered_stage(database, study_id, cases, context, report, stage,
                                                     allow_recorded=allow_recorded)
         rows, totals, execution_sha256 = _observations(report, context, root, cases, answers, stage)

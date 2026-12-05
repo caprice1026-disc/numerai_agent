@@ -13,7 +13,7 @@ import time
 from openai_codex import Codex, CodexConfig, Thread
 from openai_codex.generated.v2_all import ThreadStartParams
 
-from meta_research.exploratory import SCHEMA, _write
+from meta_research.exploratory import _write
 from meta_research.meter_isolation import ISOLATED_CONFIG, SDK_VERSION, SOURCES, isolated_container, isolated_observe
 from meta_research.meter_isolation import verify_boundary_record
 from meta_research.real_case_shadow import METHODS as SHADOW_METHODS, NATIVE_LIMIT
@@ -21,6 +21,7 @@ from meta_research.response_meter import GenerationSlot, LOCAL_PROVIDER, OpenAIR
 from meta_research.response_meter import provider_environment, provider_overrides
 from meta_research.selection_context import initial_input_sha256, instruction_sources_sha256, read_context
 from meta_research.selection_context import verify_preflight as _verify_preflight
+from meta_research.selection_profiles import DEFAULT_PROFILE, get_profile
 from meta_research.shadow import _hash
 from meta_research import suite_ledger
 from meta_research.suite_ledger import SuiteLedger, _digest, _read
@@ -35,8 +36,7 @@ from registry.store import Registry, _json
 
 
 METHODS = {"control": SHADOW_METHODS["control"], "candidate": SHADOW_METHODS["structured"]}
-INSTRUCTIONS = ("This is a synthetic research-procedure exercise. Use only the supplied case, "
-                "with no tools, files, network, or subagents. Return only the requested JSON.")
+INSTRUCTIONS, SCHEMA = DEFAULT_PROFILE.instructions, DEFAULT_PROFILE.schema
 CONFIG = ISOLATED_CONFIG
 CONTEXT_FIELDS = {"model", "effort", "provider", "cli_version"}
 INPUT_FIELDS = {"instruction_sources_sha256", "initial_input_sha256"}
@@ -57,6 +57,9 @@ _worker(sys.argv[2])
 
 
 def _check_context(context, fields):
+    if isinstance(context, dict) and "task_profile" in context:
+        get_profile(context)
+        fields = fields | {"task_profile"}
     if isinstance(context, dict) and context.get("provider") == LOCAL_PROVIDER:
         fields = fields | {"meter_backend"}
         if context.get("meter_backend") not in {"openai", "fixture"}:
@@ -81,12 +84,15 @@ def _bindings(context):
     _check_context(context, CONTEXT_FIELDS | INPUT_FIELDS)
     if not all(_hash(context[key]) for key in INPUT_FIELDS):
         raise ValueError("registered initial input requires SHA-256 commitments")
-    methods = {name: _digest({"instructions": INSTRUCTIONS, "method": text, "schema": SCHEMA})
+    profile = get_profile(context)
+    methods = {name: _digest({"instructions": profile.instructions, "method": text, "schema": profile.schema})
                for name, text in METHODS.items()}
     root = Path(__file__).resolve().parents[1]
     files = (
         "meta_research/selection_run.py", "meta_research/selection_context.py", "meta_research/response_meter.py",
         "meta_research/provider_transport.py", "meta_research/suite_ledger.py", "orchestrator/session_log.py",
+        "meta_research/selection_profiles.py", "meta_research/selection_audit.py", "meta_research/real_case_shadow.py",
+        "meta_research/exploratory.py",
         "orchestrator/worker_deadline.py")
     if context.get("isolation_image"):
         files = (*files, *SOURCES)
@@ -99,11 +105,11 @@ def _bindings(context):
         if _digest({name: implementation[name] for name in SOURCES}) != context["isolated_sources_sha256"]:
             raise ValueError("isolated SDK sources changed after the snapshot")
         environment.update(isolation_image=context["isolation_image"], **{key: context[key] for key in ISOLATION_FIELDS})
-    conditions = {"model": _digest("synthetic decision exercise; no trained model"),
+    conditions = {"model": _digest(profile.model),
                   "llm": _digest({key: context[key] for key in CONTEXT_FIELDS}),
                   "memory": _digest("no research memory supplied"), "skills": _digest("no skills supplied"),
                   "environment": _digest(environment),
-                  "scorer": _digest("exact choice v1"),
+                  "scorer": _digest(profile.rubric),
                   "operations": _digest({"implementation": implementation,
                                          "native_limit": None if context.get("isolation_image") else NATIVE_LIMIT,
                                          "local_seconds": TURN_SECONDS,
@@ -111,15 +117,13 @@ def _bindings(context):
     return methods, conditions
 
 
-def _validated(pack):
+def _validated(pack, profile=DEFAULT_PROFILE):
     cases, answers = pack["cases"], pack["answers"]
     if len(cases) != BUDGET["max_trials"] or set(answers) != {case["id"] for case in cases}:
         raise ValueError("the pack must contain two cases and a key for each")
     for case in cases:
         key = answers[case["id"]]
-        if (set(key) != {"choice", "salt"} or key["choice"] not in SCHEMA["properties"]["choice"]["enum"]
-                or not isinstance(key["salt"], str) or len(key["salt"]) < 32
-                or case["rubric_sha256"] != _digest({"protocol": "exact choice v1", "key": key})):
+        if not profile.valid_key(key) or case["rubric_sha256"] != _digest({"protocol": profile.rubric, "key": key}):
             raise ValueError("answer key differs from the frozen rubric")
     return sorted(cases, key=lambda case: case["id"]), answers
 
@@ -128,21 +132,25 @@ def confirmation_commitment_payload(selection, confirmation, context, model_hold
     """評価側で本文と採点キーを検証し、登録側に渡すハッシュだけを出力する。"""
     methods, conditions = _bindings(context)
     _check_evaluation_backend(context)
-    return suite_ledger.confirmation_commitment_payload(_validated(selection)[0], _validated(confirmation)[0], [0],
+    profile = get_profile(context)
+    selected = _validated(selection, profile)[0]
+    confirmed = _validated(confirmation, profile)[0]
+    return suite_ledger.confirmation_commitment_payload(selected, confirmed, [0],
                                                         model_holdout_sha256, methods, conditions, BUDGET, evaluation)
 
 
 def register(ledger, selection, confirmation, context, model_holdout_sha256, *, evaluation=None,
              confirmation_signature=None):
     methods, conditions = _bindings(context)
+    profile = get_profile(context)
     if evaluation is not None:
         _check_evaluation_backend(context)
     if confirmation_signature is None:
-        confirmation = _validated(confirmation)[0]
+        confirmation = _validated(confirmation, profile)[0]
     elif (not isinstance(confirmation, dict) or not isinstance(confirmation.get("cases"), dict)
           or len(confirmation["cases"]) != BUDGET["max_trials"]):
         raise ValueError("a confirmation commitment must cover two cases")
-    return ledger.register(_validated(selection)[0], confirmation, [0], model_holdout_sha256, methods, conditions,
+    return ledger.register(_validated(selection, profile)[0], confirmation, [0], model_holdout_sha256, methods, conditions,
                            BUDGET, evaluation=evaluation, confirmation_signature=confirmation_signature)
 
 
@@ -151,8 +159,8 @@ def _check_evaluation_backend(context):
         raise ValueError("evaluation policy requires authenticated metering in an isolated container")
 
 
-def _request(case, method):
-    return f"{INSTRUCTIONS}\n{METHODS[method]}\nCase data:\n{_json(case['input'])}"
+def _request(case, method, profile=DEFAULT_PROFILE):
+    return f"{profile.instructions}\n{METHODS[method]}\nCase data:\n{_json(case['input'])}"
 
 
 def _observe(entry, case, context, workspace, output, limit, deadline, *, snapshot=False, meter_url=None):
@@ -160,7 +168,8 @@ def _observe(entry, case, context, workspace, output, limit, deadline, *, snapsh
     budget_config = (f'features.rollout_budget={{enabled=true,limit_tokens={limit},'
                      f'reminder_at_remaining_tokens=[{limit // 2}],sampling_token_weight=1.0,prefill_token_weight=1.0}}')
     overrides = CONFIG + (budget_config,)
-    request = _request(case, entry["method"])
+    profile = get_profile(context)
+    request = _request(case, entry["method"], profile)
     home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
     env = None
     if context["provider"] == LOCAL_PROVIDER:
@@ -194,14 +203,14 @@ def _observe(entry, case, context, workspace, output, limit, deadline, *, snapsh
         timeout = deadline - time.monotonic() - INTERRUPT_MARGIN
         if timeout <= 0:
             raise TimeoutError("insufficient local time to start the model request")
-        entry.update(status="running", request_sha256=_digest({"prompt": request, "schema": SCHEMA}))
+        entry.update(status="running", request_sha256=_digest({"prompt": request, "schema": profile.schema}))
         _write(output, entry)
-        result = run_turn(thread, request, timeout_seconds=timeout, output_schema=SCHEMA)
+        result = run_turn(thread, request, timeout_seconds=timeout, output_schema=profile.schema)
         entry["turn_id"] = result.id
         sdk_usage = result.usage.model_dump(mode="json") if result.usage is not None else None
         entry["sdk_usage"] = sdk_usage
         _write(output, entry)
-        answer = _response(result, SCHEMA)
+        answer = _response(result, profile.schema)
         identity = verify_thread_identity(codex, thread.id, None, None)
         sessions = home / "sessions"
         usage = collect_tree(codex, [thread.id], sessions, max_threads=1)
@@ -259,10 +268,8 @@ def _isolated_worker(entry, job, slot, meter):
         return
     if not admitted:
         raise ValueError("host refused isolated generation")
-    entry.update(proof, request_sha256=_digest({"prompt": slot.prompt, "schema": SCHEMA}))
-    answer = entry["answer"]
-    if not isinstance(answer, dict) or set(answer) != {"choice"} or answer["choice"] not in SCHEMA["properties"]["choice"]["enum"]:
-        raise ValueError("isolated SDK returned an invalid choice")
+    entry.update(proof, request_sha256=_digest({"prompt": slot.prompt, "schema": slot.schema}))
+    get_profile(context).validate_answer(entry["answer"])
     if not job["snapshot"] and any(entry[key] != context[key] for key in INPUT_FIELDS):
         raise ValueError("recorded isolated input differs from registration")
 
@@ -276,9 +283,10 @@ def _worker(request_file, *, fixture_upstream=None):
         arguments = (entry, job["case"], context, Path(job["workspace"]), output, job["native_limit"], deadline)
         metering = job["metering"]
         if context["provider"] == LOCAL_PROVIDER:
-            prompt = _request(job["case"], entry["method"])
+            profile = get_profile(context)
+            prompt = _request(job["case"], entry["method"], profile)
             if job["capture"]:
-                _isolated_worker(entry, job, GenerationSlot("capture", prompt, SCHEMA, deadline), None)
+                _isolated_worker(entry, job, GenerationSlot("capture", prompt, profile.schema, deadline), None)
                 return
             path, arm = metering["path"], metering["arm"]
             backend = context["meter_backend"]
@@ -290,7 +298,7 @@ def _worker(request_file, *, fixture_upstream=None):
                                                  request_budget=BUDGET["max_trials"])
             else:
                 raise ValueError("meter backend differs from registration")
-            slot = GenerationSlot(metering["slot"], prompt, SCHEMA, deadline,
+            slot = GenerationSlot(metering["slot"], prompt, profile.schema, deadline,
                                   template_sha256=context.get("wire_template_sha256"))
             if job["container_id"] is not None:
                 _isolated_worker(entry, job, slot, meter)
@@ -348,6 +356,7 @@ def snapshot_context(context_file, directory):
     context = _read(context_file)
     _check_context(context, CONTEXT_FIELDS)
     _check_meter_key(context)
+    profile = get_profile(context)
     directory = Path(directory).resolve()
     directory.mkdir(exist_ok=False)
     entry = {"method": "control", "status": "starting"}
@@ -355,7 +364,7 @@ def snapshot_context(context_file, directory):
     output = directory / "report.json"
     _write(output, report)
     try:
-        case = {"input": {"question": "For this setup check, return choice A."}}
+        case = {"input": profile.probe_input}
         if context.get("isolation_image"):
             captured = {"method": "control", "status": "starting"}
             report["capture"] = captured
@@ -370,7 +379,7 @@ def snapshot_context(context_file, directory):
         _bounded_observe(entry, case, context, directory / "workspace", directory / "checkpoint.json",
                          None if context.get("isolation_image") else NATIVE_LIMIT,
                          time.monotonic() + TURN_SECONDS, snapshot=True, metering=metering)
-        if entry["status"] != "observed" or entry["answer"]["choice"] != "A":
+        if entry["status"] != "observed" or not profile.matches(entry["answer"], profile.probe_answer):
             raise ValueError("starting-context snapshot did not answer the setup check")
         registered = {**context, **{key: entry[key] for key in INPUT_FIELDS}}
         _write(directory / "context.json", registered)
@@ -400,8 +409,8 @@ def _check_registered_stage(ledger, study_id, stage, context):
 
 
 def run(ledger, study_id, selection, context, directory):
-    cases, answers = _validated(selection)
     _check_registered_stage(ledger, study_id, "selection", context)
+    cases, answers = _validated(selection, get_profile(context))
 
     def reserve():
         return ledger.reserve(study_id, "selection", cases), cases, answers
@@ -412,14 +421,16 @@ def run(ledger, study_id, selection, context, directory):
 def run_confirmation(ledger, study_id, confirmation_path, context, directory):
     """評価側で署名の確認と予約を経て、未使用課題を実行する。"""
     _check_registered_stage(ledger, study_id, "confirmation", context)
+    profile = get_profile(context)
 
     def reserve():
-        return ledger.reserve_confirmation(study_id, lambda: _validated(_read(confirmation_path)))
+        return ledger.reserve_confirmation(study_id, lambda: _validated(_read(confirmation_path), profile))
 
     return _run_stage(study_id, "confirmation", context, directory, reserve)
 
 
 def _run_stage(study_id, stage, context, directory, reserve):
+    profile = get_profile(context)
     directory = Path(directory).resolve()
     directory.mkdir(exist_ok=False)
     workspaces = directory / "workspaces"
@@ -475,7 +486,7 @@ def _run_stage(study_id, stage, context, directory, reserve):
                         if receipt["id"] != entry["provider_slot"] or receipt["response_id"] in response_ids:
                             raise ValueError("provider receipt belongs to a different or already scored trial")
                         response_ids.add(receipt["response_id"])
-                    entry["success"] = entry["answer"]["choice"] == answers[case["id"]]["choice"]
+                    entry["success"] = profile.matches(entry["answer"], answers[case["id"]])
             except Exception as exc:
                 status = "deadline_exceeded" if isinstance(exc, TimeoutError) else "failed"
                 entry.update(status=status, error_type=type(exc).__name__)
