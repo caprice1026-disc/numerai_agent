@@ -22,6 +22,7 @@ from meta_research.response_meter import provider_environment, provider_override
 from meta_research.selection_context import initial_input_sha256, instruction_sources_sha256, read_context
 from meta_research.selection_context import verify_preflight as _verify_preflight
 from meta_research.shadow import _hash
+from meta_research import suite_ledger
 from meta_research.suite_ledger import SuiteLedger, _digest, _read
 from orchestrator.agent_toy import _response
 from orchestrator.budget import Budget
@@ -123,12 +124,26 @@ def _validated(pack):
     return sorted(cases, key=lambda case: case["id"]), answers
 
 
-def register(ledger, selection, confirmation, context, model_holdout_sha256, *, evaluation=None):
+def confirmation_commitment_payload(selection, confirmation, context, model_holdout_sha256, evaluation):
+    """評価側で本文と採点キーを検証し、登録側に渡すハッシュだけを出力する。"""
+    methods, conditions = _bindings(context)
+    _check_evaluation_backend(context)
+    return suite_ledger.confirmation_commitment_payload(_validated(selection)[0], _validated(confirmation)[0], [0],
+                                                        model_holdout_sha256, methods, conditions, BUDGET, evaluation)
+
+
+def register(ledger, selection, confirmation, context, model_holdout_sha256, *, evaluation=None,
+             confirmation_signature=None):
     methods, conditions = _bindings(context)
     if evaluation is not None:
         _check_evaluation_backend(context)
-    return ledger.register(_validated(selection)[0], _validated(confirmation)[0], [0],
-                           model_holdout_sha256, methods, conditions, BUDGET, evaluation=evaluation)
+    if confirmation_signature is None:
+        confirmation = _validated(confirmation)[0]
+    elif (not isinstance(confirmation, dict) or not isinstance(confirmation.get("cases"), dict)
+          or len(confirmation["cases"]) != BUDGET["max_trials"]):
+        raise ValueError("a confirmation commitment must cover two cases")
+    return ledger.register(_validated(selection)[0], confirmation, [0], model_holdout_sha256, methods, conditions,
+                           BUDGET, evaluation=evaluation, confirmation_signature=confirmation_signature)
 
 
 def _check_evaluation_backend(context):
@@ -492,11 +507,18 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True)
     snapshot_args = actions.add_parser("snapshot")
     snapshot_args.add_argument("directory")
+    prepare_args = actions.add_parser("prepare-confirmation")
+    prepare_args.add_argument("selection")
+    prepare_args.add_argument("confirmation")
+    prepare_args.add_argument("model_holdout_sha256")
+    prepare_args.add_argument("evaluation")
+    prepare_args.add_argument("payload")
     register_args = actions.add_parser("register")
     register_args.add_argument("selection")
     register_args.add_argument("confirmation")
     register_args.add_argument("model_holdout_sha256")
     register_args.add_argument("--evaluation")
+    register_args.add_argument("--confirmation-signature")
     run_args = actions.add_parser("run")
     run_args.add_argument("study_id")
     run_args.add_argument("selection")
@@ -513,11 +535,22 @@ def main():
         snapshot_context(args.context, args.directory)
         print(str(Path(args.directory).resolve() / "context.json"))
         return
+    if args.action == "prepare-confirmation":
+        payload = confirmation_commitment_payload(_read(args.selection), _read(args.confirmation), context,
+                                                  args.model_holdout_sha256, _read(args.evaluation))
+        with Path(args.payload).open("xb") as stream:
+            stream.write(payload)
+        print(_json({"payload_sha256": hashlib.sha256(payload).hexdigest()}))
+        return
     with closing(SuiteLedger(args.database)) as ledger:
         if args.action == "register":
             evaluation = _read(args.evaluation) if args.evaluation is not None else None
+            signature = None
+            if args.confirmation_signature is not None:
+                with Path(args.confirmation_signature).open("r", encoding="ascii") as stream:
+                    signature = stream.read(4097)
             print(register(ledger, _read(args.selection), _read(args.confirmation), context, args.model_holdout_sha256,
-                           evaluation=evaluation))
+                           evaluation=evaluation, confirmation_signature=signature))
             return
         if args.action == "confirm":
             try:

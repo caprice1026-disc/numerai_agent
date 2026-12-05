@@ -35,6 +35,8 @@
 
 リポジトリルートで `python -m meta_research.suite_ledger <db> register <plan.json>` を実行する。計画には `selection`、`confirmation`、`seeds`、`model_holdout_sha256`、`methods`、`conditions`、`budget` が必要。課題は `id`、研究側へ提示する JSON オブジェクト `input`、主要資料と採点規則の `source_sha256`、`rubric_sha256` を持つ。派生資料でも元資料の識別子を共有する。`conditions` は `shadow.CONDITION_KEYS` から台帳が計算する `suite` と `data` を除いた項目を持つ。`budget` は各段階の各手順に同じ上限を与える。
 
+この直接登録は確認課題を扱う権限がある担当者向けである。確認パックの保管と登録を分ける場合は、評価者が課題ID・内容のハッシュ・比較条件との対応を記載した登録資料に署名し、選択ランナーの登録コマンドへ渡す。[確認課題の事前登録](meta-confirmation-commitment.md)
+
 同じ `<db>` に既知の露出を `expose <cases.json>` で登録する。開示前に `reserve <study-id> <selection|confirmation> <cases.json>` を実行する。完了したら、返された条件・予算、実行結果を含む `control`、`candidate` の JSON を `finish <study-id> <selection|confirmation> <arms.json>` に渡す。`finish` は比較結果を保存する。確認予約に使うには、事前登録した独立評価者の署名を台帳で検証する。課題、正解、元資料、台帳を保護された評価側の領域に置く。採点結果の復元は同じ完了記録の再送に限る。[確認予約の現行手順](meta-evaluator-attestation.md)
 
 ## 検証と復旧

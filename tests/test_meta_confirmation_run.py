@@ -24,6 +24,7 @@ from test_meta_response_meter import MODEL, response
 
 
 SENTINEL = "fixture-preflight-only"
+COMMITMENT_NAMESPACE = "numerai-meta-confirmation-commitment"
 
 
 def fixture_answer(body):
@@ -118,8 +119,14 @@ def fixture_statements(report, directory):
     return files
 
 
-def sign(key, message):
-    signed = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", NAMESPACE],
+def evaluator_key(key):
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True, timeout=10,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return " ".join(key.with_suffix(".pub").read_text(encoding="ascii").split()[:2])
+
+
+def sign(key, message, *, namespace=NAMESPACE):
+    signed = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", namespace],
                             input=message, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10)
     return signed.stdout.decode("ascii")
 
@@ -128,6 +135,68 @@ def stage_record(ledger, study, stage):
     return ledger.connection.execute(
         "SELECT s.result, s.completed_at, a.attestation FROM stages s JOIN stage_attestations a "
         "USING (study_id, stage) WHERE s.study_id=? AND s.stage=?", (study, stage)).fetchone()
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "local OpenSSH is needed to sign the fixture")
+class ConfirmationCommitmentTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.ledger = SuiteLedger(root / "suite.sqlite")
+        self.addCleanup(self.ledger.close)
+        self.key = root / "evaluator"
+        self.policy = {"public_key": evaluator_key(self.key), "minimum_candidate_gain": 1}
+        self.selection = fixture_path("selection", "unit-selection")
+        self.confirmation = fixture_path("confirmation", "unit-sealed-only")
+        self.holdout = _digest("synthetic model holdout")
+        repository = Path(__file__).resolve().parents[1]
+        sources = {name: hashlib.sha256((repository / name).read_bytes()).hexdigest() for name in selection.SOURCES}
+        self.context = {"provider": "local_meter", "meter_backend": "openai", "model": MODEL,
+                        "effort": "low", "cli_version": selection.SDK_VERSION,
+                        "isolation_image": "sha256:" + "e" * 64, "isolated_sources_sha256": _digest(sources),
+                        "instruction_sources_sha256": _digest("fixture instructions"),
+                        "initial_input_sha256": _digest("fixture initial input"),
+                        "wire_template_sha256": _digest("fixture wire template")}
+        self.message = selection.confirmation_commitment_payload(
+            self.selection, self.confirmation, self.context, self.holdout, self.policy)
+        self.payload = json.loads(self.message)
+        self.signature = sign(self.key, self.message, namespace=COMMITMENT_NAMESPACE)
+
+    def register(self, *, payload=None, context=None, signature=None):
+        return selection.register(self.ledger, self.selection, self.payload if payload is None else payload,
+                                  self.context if context is None else context, self.holdout, evaluation=self.policy,
+                                  confirmation_signature=self.signature if signature is None else signature)
+
+    def test_signed_registration_only_supplies_case_commitments(self):
+        commitments = _cases(self.confirmation["cases"])
+        self.assertEqual(set(self.payload), {"version", "registration_sha256", "cases"})
+        self.assertEqual(self.payload["cases"], commitments)
+        with patch.object(selection, "_validated", wraps=selection._validated) as validate:
+            study = self.register()
+        validate.assert_called_once_with(self.selection)
+
+        _, entry = self.ledger._plan(study, "confirmation")
+        self.assertEqual(entry["cases"], commitments)
+        stored, = self.ledger.connection.execute("SELECT plan FROM studies WHERE study_id=?", (study,)).fetchone()
+        secrets = [case["input"]["tag"] for case in self.confirmation["cases"]]
+        secrets += [key["salt"] for key in self.confirmation["answers"].values()]
+        for value in secrets:
+            self.assertNotIn(value.encode("ascii"), self.message)
+            self.assertNotIn(value, stored)
+        self.assertEqual(self.ledger._seen(), set())
+        with self.assertRaisesRegex(ValueError, "completed selection"):
+            self.ledger.reserve_confirmation(study, lambda: self.fail("unsigned selection read the confirmation pack"))
+
+    def test_tampered_commitment_or_foreign_context_cannot_register(self):
+        tampered = json.loads(self.message)
+        first_case = next(iter(tampered["cases"].values()))
+        first_case["input_sha256"] = _digest("different sealed content")
+        for mutation in ({"payload": tampered}, {"context": {**self.context, "effort": "high"}},
+                         {"signature": sign(self.key, self.message)}):
+            with self.subTest(argument=next(iter(mutation))), self.assertRaises(ValueError):
+                self.register(**mutation)
+        self.assertEqual(self.ledger.connection.execute("SELECT COUNT(*) FROM studies").fetchone(), (0,))
 
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "local OpenSSH is needed to attest the fixture")
@@ -154,22 +223,22 @@ class ConfirmationRunTests(unittest.TestCase):
         context_path.write_text(_json(initial_context), encoding="utf-8")
         context = selection.snapshot_context(context_path, root / "snapshot")
         key = root / "test-evaluator"
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True, timeout=10,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        public_key = " ".join(key.with_suffix(".pub").read_text(encoding="ascii").split()[:2])
-        policy = {"public_key": public_key, "minimum_candidate_gain": 1}
+        policy = {"public_key": evaluator_key(key), "minimum_candidate_gain": 1}
         selection_pack = fixture_path("selection", "fixture-selection")
         confirmation_pack = fixture_path("confirmation", "fixture-confirmation")
         sealed = root / "sealed-confirmation.json"
         sealed.write_text(_json(confirmation_pack), encoding="utf-8")
+        holdout = _digest("synthetic model holdout")
+        commitment = selection.confirmation_commitment_payload(selection_pack, confirmation_pack, context, holdout, policy)
+        signature = sign(key, commitment, namespace=COMMITMENT_NAMESPACE)
         selection_sources = _exposure_keys(_cases(selection_pack["cases"]))
         confirmation_sources = _exposure_keys(_cases(confirmation_pack["cases"]))
         self.assertFalse(selection_sources & confirmation_sources)
         suite_path = root / "suite.sqlite"
         selection_root, confirmation_root = root / "selection", root / "confirmation"
         with closing(SuiteLedger(suite_path)) as ledger:
-            study = selection.register(ledger, selection_pack, confirmation_pack, context,
-                                       _digest("synthetic model holdout"), evaluation=policy)
+            study = selection.register(ledger, selection_pack, json.loads(commitment), context, holdout,
+                                       evaluation=policy, confirmation_signature=signature)
             selected = selection.run(ledger, study, selection_pack, context, selection_root)
             audited = audit_selection(suite_path, study, selection_pack, context, selection_root)
             self.assertEqual(audited["candidate_gain"], 2)

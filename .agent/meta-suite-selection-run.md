@@ -27,6 +27,8 @@ SDK の `rollout_budget` はセッション内の補助制限で、観測 token 
 
 評価担当が `selection.json` と `confirmation.json` を別々に用意する。各ファイルは台帳の形式に沿う `cases` と、課題 ID ごとの `answers` を含む。採点キーは `choice` と十分に長いランダムな `salt` を持ち、各課題の `rubric_sha256` に `{"protocol":"exact choice v1","key":...}` の正規化 JSON の SHA-256 を指定する。現行ランナーの `context.json` は共通のモデル設定と SDK が付加する開始入力を固定したファイルで、事前に合成チェックから生成する。[開始入力の固定手順](meta-initial-input.md)
 
+次の例は、確認パックを扱う権限がある担当者がファイルを直接渡す従来の手順である。登録担当者に確認パックを渡さずに事前登録する場合は、評価者の署名付き資料を使う。[確認課題の事前登録](meta-confirmation-commitment.md)
+
 ```text
 python -m meta_research.selection_run <台帳> <context.json> register <selection.json> <confirmation.json> <モデルHoldout参照SHA256>
 python -m meta_research.selection_run <台帳> <context.json> run <登録で返されたID> <selection.json> <新規出力先>

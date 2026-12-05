@@ -9,7 +9,11 @@ import secrets
 import sqlite3
 
 from meta_research import evaluator_attestation, shadow
+from registry import ssh_signatures
 from registry.store import _json, _now
+
+
+CONFIRMATION_NAMESPACE = "numerai-meta-confirmation-commitment"
 
 
 def _digest(value):
@@ -41,6 +45,30 @@ def _cases(cases):
 
 def _exposure_keys(commitments):
     return {(kind, case[kind]) for case in commitments.values() for kind in ("input_sha256", "source_sha256")}
+
+
+def _confirmation_commitment(selection, confirmation, seeds, model_holdout_sha256, settings):
+    registration = {"selection_sha256": _digest(selection), "seeds": seeds,
+                    "model_holdout_sha256": model_holdout_sha256, **settings}
+    return {"version": 1, "registration_sha256": _digest(registration), "cases": confirmation}
+
+
+def _confirmation_message(commitment):
+    return (_json(commitment) + "\n").encode("utf-8")
+
+
+def confirmation_commitment_payload(selection, confirmation, seeds, model_holdout_sha256, methods, conditions, budget,
+                                    evaluation):
+    selected = _cases(selection)
+    evaluator_attestation.validate_policy(evaluation, len(selected) * len(seeds))
+    settings = {"methods": methods, "conditions": conditions, "budget": budget, "evaluation": evaluation}
+    commitment = _confirmation_commitment(selected, _cases(confirmation), seeds, model_holdout_sha256, settings)
+    return _confirmation_message(commitment)
+
+
+def _verify_confirmation(commitment, evaluation, signature):
+    ssh_signatures.verify(evaluation["public_key"], _confirmation_message(commitment), signature,
+                          namespace=CONFIRMATION_NAMESPACE, principal=evaluator_attestation.PRINCIPAL)
 
 
 def _reservation(plan, entry):
@@ -118,7 +146,8 @@ class SuiteLedger:
         with self._write():
             self._record_exposure(keys)
 
-    def register(self, selection, confirmation, seeds, model_holdout_sha256, methods, conditions, budget, *, evaluation=None):
+    def register(self, selection, confirmation, seeds, model_holdout_sha256, methods, conditions, budget, *,
+                 evaluation=None, confirmation_signature=None):
         if (not isinstance(methods, dict) or set(methods) != {"control", "candidate"}
                 or not all(shadow._hash(digest) for digest in methods.values()) or len(set(methods.values())) != 2):
             raise ValueError("control and candidate require distinct fixed method digests")
@@ -128,7 +157,30 @@ class SuiteLedger:
         if (not isinstance(budget, dict) or set(budget) != shadow.BUDGET_KEYS
                 or any(type(limit) is not int or limit <= 0 for limit in budget.values())):
             raise ValueError("budget must fix all positive integer limits")
-        packs = {"selection": _cases(selection), "confirmation": _cases(confirmation)}
+        selected = _cases(selection)
+        settings = {"methods": methods, "conditions": conditions, "budget": budget}
+        if evaluation is not None:
+            evaluator_attestation.validate_policy(evaluation, len(selected) * len(seeds))
+            settings["evaluation"] = evaluation
+        if confirmation_signature is None:
+            confirmed = _cases(confirmation)
+        else:
+            if evaluation is None or not isinstance(confirmation_signature, str):
+                raise ValueError("a confirmation commitment requires an evaluator policy and signature")
+            confirmed = confirmation.get("cases") if isinstance(confirmation, dict) else None
+            if not isinstance(confirmed, dict) or not confirmed or any(
+                    not isinstance(name, str) or not name.strip() or not isinstance(case, dict)
+                    or set(case) != {"input_sha256", "source_sha256", "rubric_sha256"}
+                    or not all(shadow._hash(digest) for digest in case.values()) for name, case in confirmed.items()):
+                raise ValueError("invalid confirmation case commitments")
+            if len({case["input_sha256"] for case in confirmed.values()}) != len(confirmed):
+                raise ValueError("suite contains duplicate case content")
+            expected = _confirmation_commitment(selected, confirmed, seeds, model_holdout_sha256, settings)
+            if _confirmation_message(confirmation) != _confirmation_message(expected):
+                raise ValueError("confirmation commitment differs from registration")
+            confirmation_signature = confirmation_signature.replace("\r\n", "\n").strip()
+            _verify_confirmation(expected, evaluation, confirmation_signature)
+        packs = {"selection": selected, "confirmation": confirmed}
         selection_keys, confirmation_keys = map(_exposure_keys, packs.values())
         if selection_keys & confirmation_keys:
             raise ValueError("selection and confirmation overlap in case content or source")
@@ -147,10 +199,9 @@ class SuiteLedger:
                 if budget["max_trials"] < len(cases) * len(seeds):
                     raise ValueError("trial budget does not cover the frozen case and seed pairs")
                 suites[stage] = {"suite": suite, "cases": cases}
-            plan = {"version": 1, "suites": suites, "methods": methods, "conditions": conditions, "budget": budget}
-            if evaluation is not None:
-                evaluator_attestation.validate_policy(evaluation, len(packs["selection"]) * len(seeds))
-                plan.update(version=2, evaluation=evaluation)
+            plan = {"version": 2 if evaluation is not None else 1, "suites": suites, **settings}
+            if confirmation_signature is not None:
+                plan["confirmation_signature"] = confirmation_signature
             study_id = _digest(plan)
             self.connection.execute("INSERT OR IGNORE INTO studies VALUES (?, ?, ?)", (study_id, _json(plan), _now()))
             return study_id
@@ -162,6 +213,14 @@ class SuiteLedger:
         plan = json.loads(row[0])
         if _digest(plan) != study_id:
             raise ValueError("registered study content differs")
+        if "confirmation_signature" in plan:
+            selected = plan["suites"]["selection"]
+            confirmed = plan["suites"]["confirmation"]
+            suite = selected["suite"]
+            settings = {key: plan[key] for key in ("methods", "conditions", "budget", "evaluation")}
+            expected = _confirmation_commitment(selected["cases"], confirmed["cases"], suite["seeds"],
+                                                suite["model_holdout_sha256"], settings)
+            _verify_confirmation(expected, plan["evaluation"], plan["confirmation_signature"])
         return plan, plan["suites"][stage]
 
     def reserve(self, study_id, stage, cases):

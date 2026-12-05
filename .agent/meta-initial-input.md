@@ -33,6 +33,8 @@ SDK 0.174.0 の高水準の `thread_start` は開始応答の指示ファイル�
 
 リポジトリのルートで仮想環境のPythonを使う。`runs/model-settings.json` に `model`、`effort`、`provider`、`cli_version` を用意する。以下の１行目で固定の合成チェックを１回実行し、２行目からの選択課題には生成した `context.json` を使う。
 
+２行目は確認パックを扱う権限がある担当者向けの従来の登録方法である。確認パックを評価側に保管したまま登録する方法は、別途署名付き資料を用意する。[確認課題の事前登録](meta-confirmation-commitment.md)
+
     python -c "from meta_research.selection_run import snapshot_context; snapshot_context('runs/model-settings.json', 'runs/selection-context')"
     python -m meta_research.selection_run <台帳> runs/selection-context/context.json register <selection.json> <confirmation.json> <モデルHoldout参照SHA256>
     python -m meta_research.selection_run <台帳> runs/selection-context/context.json run <登録で返されたID> <selection.json> <新規出力先>
