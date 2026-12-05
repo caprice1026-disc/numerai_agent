@@ -71,6 +71,8 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 
 Linux では、提出側が評価台帳を開かずに送信権の取得と結果の記録を依頼できる。[評価側と提出側の接続手順](.agent/numerai-upload-authority.md)
 
+提出側のコマンドでは、署名付き資料のローカル照合と、送信権を使う実行を選べる。登録の応答を照合するときは、コマンドが返したアップロードIDを使う。[提出コマンドの使い方](.agent/numerai-submit-command.md)
+
 既露出の過去データを訓練・検証期間に分け、固定baselineと公式CORR scorerの接続、２回の再現性も試した。これは未露出Holdoutや時点整合性を証明するバックテストではない。手順と結果は [.agent/real-research-baseline.md](.agent/real-research-baseline.md) を参照。
 
 保存済みの実研究比較を再照合し、12日間の既露出検証で基準モデルを研究側の採用記録に登録した。ライブ運用の採用記録は運用者の署名と提出観測を別に照合する。[採用台帳の実行記録](.agent/model-selection-ledger.md)

@@ -22,6 +22,7 @@ COMMON_MODULES = ("deployment/__init__.py", "deployment/authority.py", "deployme
                   "registry/__init__.py", "registry/store.py", "registry/ssh_signatures.py")
 EVALUATOR_MODULES = ("deployment/ledger.py", "evaluation/__init__.py", "evaluation/holdout.py", "evaluation/deployment_claim.py",
                      "evaluation/upload_authority.py")
+SENDER_MODULES = ("deployment/submit_model.py", "deployment/upload_transport.py")
 SECURITY = ("--pull=never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges")
 
 INITIALIZE = """
@@ -99,11 +100,14 @@ assert info.st_uid == 10001 and info.st_gid == 11000 and stat.S_IMODE(info.st_mo
 """
 
 SENDER = """
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 import socket
 import sys
+from unittest.mock import patch
 
 mode = sys.argv[1]
 assert (os.geteuid(), os.getegid()) == (65533 if mode == 'wrong-uid' else 65534, 11000)
@@ -119,8 +123,8 @@ for name in ('registry.sqlite', 'labels-canary.txt', 'log-canary.txt'):
         pass
 
 sys.path.insert(0, '/code')
+from deployment import submit_model
 from deployment.authority import UploadAuthorityClient
-from deployment.model_upload import send_model_upload
 
 code = Path('/code')
 fixture = json.loads((code / 'fixture.json').read_bytes())
@@ -166,11 +170,16 @@ class FakeTransport:
         return fixture['upload_id']
 
 transport = FakeTransport()
-result = send_model_upload(authority, transport, (code / 'handoff.json').read_bytes(),
-                           (code / 'handoff.sig').read_text(encoding='ascii'), (code / 'trusted.pub').read_text(encoding='ascii'),
-                           code / 'candidate.pkl', spec, request_id=statement['request_id'], model_id=statement['model_id'],
-                           round_number=statement['round_number'])
-print(json.dumps({'result': result, 'transport': transport.calls}))
+files = ('handoff.json', 'handoff.sig', 'trusted.pub', 'candidate.pkl', 'request-spec.json')
+arguments = ['send', *(str(code / name) for name in files), statement['request_id'], statement['model_id'],
+             str(statement['round_number']), '--authority-socket', '/authority/submit.sock', '--evaluator-uid', '10001']
+stdout, stderr = io.StringIO(), io.StringIO()
+with (patch.dict(os.environ, NUMERAI_PUBLIC_ID='synthetic-public', NUMERAI_SECRET_KEY='synthetic-private'),
+      patch.object(submit_model, 'NumeraiUploadTransport', return_value=transport),
+      redirect_stdout(stdout), redirect_stderr(stderr)):
+    exit_code = submit_model.main(arguments)
+output = json.loads(stdout.getvalue()) if stdout.getvalue() else None
+print(json.dumps({'exit_code': exit_code, 'output': output, 'stderr': stderr.getvalue(), 'transport': transport.calls}))
 """
 
 
@@ -205,14 +214,17 @@ class UploadAuthorityIsolationTests(unittest.TestCase):
 
         sender = self.container(image, sender_code, SENDER_UID, mounts, SENDER, "send")
         self.assert_boundary(sender, image, SENDER_UID, {"/authority": ("volume", False, socket_volume)})
-        self.assertEqual(self.run_sender(sender), {"result": UPLOAD_ID, "transport": ["authorize", "put", "register"]})
+        identity = {"request_id": REQUEST_ID, "model_id": MODEL_ID, "round_number": ROUND_NUMBER, "package_sha256": PACKAGE_SHA}
+        self.assertEqual(self.run_sender(sender), {"exit_code": 0, "output": {**identity, "status": "tracking", "upload_id": UPLOAD_ID},
+                                                  "stderr": "", "transport": ["authorize", "put", "register"]})
         self.assertEqual(self.read_state(evaluator), ["tracking", UPLOAD_ID])
 
         docker("stop", "--time", "5", evaluator)
         docker("start", evaluator)
         self.wait_for_socket(evaluator)
         self.assertEqual(self.read_state(evaluator), ["tracking", UPLOAD_ID])
-        self.assertEqual(self.run_sender(sender), {"result": None, "transport": []})
+        self.assertEqual(self.run_sender(sender), {"exit_code": 1, "output": {**identity, "status": "not_claimed"},
+                                                  "stderr": "", "transport": []})
         self.assertEqual(self.read_state(evaluator), ["tracking", UPLOAD_ID])
 
     def stage_synthetic_fixture(self, root):
@@ -222,7 +234,7 @@ class UploadAuthorityIsolationTests(unittest.TestCase):
                      "package_sha256": PACKAGE_SHA, "spec_sha256": hashlib.sha256(_json(SPEC).encode()).hexdigest(),
                      "holdout_receipt_sha256": "c" * 64, "scoring_proof_sha256": "d" * 64}
         fixture = _json({"statement": statement, "spec": SPEC, "upload_id": UPLOAD_ID}).encode("utf-8")
-        for directory, modules in ((evaluator, COMMON_MODULES + EVALUATOR_MODULES), (sender, COMMON_MODULES)):
+        for directory, modules in ((evaluator, COMMON_MODULES + EVALUATOR_MODULES), (sender, COMMON_MODULES + SENDER_MODULES)):
             directory.mkdir()
             (directory / "fixture.json").write_bytes(fixture)
             for name in modules:
@@ -241,6 +253,7 @@ class UploadAuthorityIsolationTests(unittest.TestCase):
         (sender / "handoff.sig").write_bytes(signed.stdout)
         (sender / "trusted.pub").write_text(public_key, encoding="ascii")
         (sender / "candidate.pkl").write_bytes(PACKAGE)
+        (sender / "request-spec.json").write_text(_json(SPEC), encoding="utf-8")
         if os.name == "posix":
             for directory in (evaluator, sender):
                 directory.chmod(0o755)

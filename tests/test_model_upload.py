@@ -1,13 +1,17 @@
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from deployment import submit_model
 from deployment.handoff import NAMESPACE, handoff_payload
 from deployment.ledger import DeploymentLedger
 from deployment.model_upload import send_model_upload
@@ -28,6 +32,11 @@ PACKAGE = b"synthetic submission package"
 PACKAGE_SHA = hashlib.sha256(PACKAGE).hexdigest()
 SERVER_FILENAME = "fixture/model.pkl"
 STORAGE_URL = "fixture-storage-url"
+CREDENTIAL_ENV = {"NUMERAI_PUBLIC_ID", "NUMERAI_SECRET_KEY", "NUMERAI_MCP_AUTH"}
+
+
+def credential_free_environment():
+    return {name: os.environ[name] for name in os.environ if name not in CREDENTIAL_ENV}
 
 
 class SyntheticAuthority(DeploymentLedger):
@@ -139,6 +148,76 @@ class ModelUploadTests(unittest.TestCase):
         request = self.authority.get_request(REQUEST_ID)
         self.assertEqual((request["state"], request["remote_id"]), (state, remote_id))
         self.assertEqual(self.authority.observations(REQUEST_ID), [])
+
+    def submit_arguments(self, action, *, spec=SPEC, signature=None):
+        root = self.package.parent
+        payload, signed, key, spec_file = (root / name for name in ("handoff.json", "handoff.sig", "evaluator.pub", "spec.json"))
+        payload.write_bytes(self.payload)
+        signed.write_text(self.signature if signature is None else signature, encoding="ascii")
+        key.write_text(self.public_key + "\n", encoding="ascii")
+        spec_file.write_text(_json(spec), encoding="utf-8")
+        arguments = [action, *(str(path) for path in (payload, signed, key, self.package, spec_file)),
+                     REQUEST_ID, MODEL_ID, str(ROUND_NUMBER)]
+        if action == "send":
+            arguments += ["--authority-socket", str(root / "unused.sock"), "--evaluator-uid", "10001"]
+        return arguments
+
+    def test_verify_cli_works_without_credentials_or_authority_socket(self):
+        result = subprocess.run([sys.executable, "-B", "-m", "deployment.submit_model", *self.submit_arguments("verify")],
+                                env=credential_free_environment(), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(json.loads(result.stdout), {"status": "verified", "request_id": REQUEST_ID, "model_id": MODEL_ID,
+                                                      "round_number": ROUND_NUMBER, "package_sha256": PACKAGE_SHA})
+        self.assert_state("prepared")
+
+    def test_invalid_cli_send_does_not_read_secrets_or_construct_authority(self):
+        reads = []
+
+        class ObservedEnvironment(dict):
+            def __getitem__(self, name):
+                if name in CREDENTIAL_ENV:
+                    reads.append(name)
+                return super().__getitem__(name)
+
+            def get(self, name, default=None):
+                if name in CREDENTIAL_ENV:
+                    reads.append(name)
+                return super().get(name, default)
+
+        for invalid in ({"spec": {**SPEC, "expected_tickers": 4}}, {"signature": "invalid synthetic signature"}):
+            arguments = self.submit_arguments("send", **invalid)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (self.subTest(argument=next(iter(invalid))), patch.object(submit_model.sys, "platform", "linux"),
+                  patch.object(submit_model.os, "environ", ObservedEnvironment(credential_free_environment())),
+                  patch.object(submit_model, "UploadAuthorityClient") as authority,
+                  patch.object(submit_model, "NumeraiUploadTransport") as transport,
+                  redirect_stdout(stdout), redirect_stderr(stderr)):
+                self.assertEqual(submit_model.main(arguments), 1)
+                authority.assert_not_called()
+                transport.assert_not_called()
+                self.assertEqual(reads, [])
+                self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", "model upload unavailable\n"))
+        self.assert_state("prepared")
+
+    def test_cli_exposes_known_upload_id_after_local_receipt_failure(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        arguments = self.submit_arguments("send")
+        transport = FixtureTransport(self.calls)
+        environment = {**credential_free_environment(), "NUMERAI_PUBLIC_ID": "fixture-public", "NUMERAI_SECRET_KEY": "fixture-secret"}
+        with (patch.object(submit_model.sys, "platform", "linux"),
+              patch.object(submit_model.os, "environ", environment),
+              patch.object(submit_model, "UploadAuthorityClient", return_value=self.authority),
+              patch.object(submit_model, "NumeraiUploadTransport", return_value=transport),
+              patch.object(self.authority, "record_remote_id", side_effect=RuntimeError("unpublished local receipt error")),
+              redirect_stdout(stdout), redirect_stderr(stderr)):
+            self.assertEqual(submit_model.main(arguments), 1)
+        self.assertEqual(json.loads(stdout.getvalue()), {"status": "reconciliation_required", "upload_id": UPLOAD_ID,
+                                                         "request_id": REQUEST_ID, "model_id": MODEL_ID,
+                                                         "round_number": ROUND_NUMBER, "package_sha256": PACKAGE_SHA})
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(transport.committed, [UPLOAD_ID])
+        self.assert_state("unknown")
 
     def test_success_tracks_upload_id_without_observing_a_submission(self):
         transport = FixtureTransport(self.calls)

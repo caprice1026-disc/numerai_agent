@@ -39,4 +39,24 @@ Linux では、`python -m evaluation.upload_authority` を評価側で起動し�
 
 合成台帳を使った別々の非 root コンテナで、送信権の取得とアップロードIDの記録を確認した。提出側は評価台帳や保護資料を開けず、評価側の再起動後も同じ要求では再送しなかった。実運用の権限配置と限定認証、実アップロードは未検証である。[隔離試験の結果](../.agent/numerai-upload-authority.md#outcomes--retrospective)
 
+## 提出前の検証と送信コマンド
+
+提出前に設定まで含めて照合するには `verify` を使う。運用側が `VerifiedDeploymentLedger.prepare` に渡した、秘密情報を含まない `request-spec.json` と、事前に信頼した `evaluator.pub` を用意する。準備証明に含まれる設定のハッシュをその JSON と照合する。要求ID・モデルID・ラウンドは提出側の運用設定から指定する。ローカルのファイルと OpenSSH だけで実行できる。
+
+```text
+python -m deployment.submit_model verify handoff.json handoff.json.sig evaluator.pub candidate.pkl request-spec.json request-id model-id 1413
+```
+
+使用する実行環境とデータ版は、準備前に公式の選択可能な一覧で確認する。CLI は各 ID の UUID 形式と、署名した設定との一致を確認する。[データ版と実行環境の確認](../docs/numerai-integration.md)
+
+送信を行う Linux の提出プロセスでは、評価側のソケットと UID を指定し、提出用の認証情報を `NUMERAI_PUBLIC_ID` と `NUMERAI_SECRET_KEY` で供給する。以下は引数の例である。
+
+```text
+python -m deployment.submit_model send handoff.json handoff.json.sig evaluator.pub candidate.pkl request-spec.json request-id model-id 1413 --authority-socket /authority/submit.sock --evaluator-uid 10001
+```
+
+`verify` の成功は `verified`、`send` がアップロードIDを記録した場合は `tracking` として返り、終了コードは `0` になる。送信権を得られなければ `not_claimed`、遠隔結果の照合が必要なら `reconciliation_required` を返し、終了コードは `1` になる。同じ要求を照合し続けるときは、記録済みの遠隔IDと台帳を使う。[提出コマンドの実行計画](../.agent/numerai-submit-command.md)
+
+ローカルの検証と、分離した Linux コンテナでの模擬送信を試験した。評価側の再起動後に同じ要求を実行すると `not_claimed` を返し、模擬登録を繰り返さなかった。[提出コマンドの検証結果](../.agent/numerai-submit-command.md#outcomes--retrospective)
+
 [設計文書](../docs/numerai-integration.md)を参照。

@@ -73,3 +73,5 @@
 評価側は `python -m evaluation.upload_authority`、提出側は `deployment.authority.UploadAuthorityClient` を `deployment.model_upload.send_model_upload` と組み合わせる。通信は Linux のファイルパスで接続する Unix ソケットと、カーネルが返す相手プロセスの認証情報を使う。送信権と照合は現在の SQLite 台帳と既存の OpenSSH 署名検証を使う。[Linux の Unix ソケット仕様](https://man7.org/linux/man-pages/man7/unix.7.html)
 
 2026-12-05 の更新では、Linux コンテナでの相互 UID 照合、合成送信、評価側再起動後の状態確認を追記した。
+
+提出側からこのソケットに接続するコマンドは、署名済みの内容をローカルで検査する `verify` と、送信を明示する `send` を備える。[提出コマンドの使い方](numerai-submit-command.md)
