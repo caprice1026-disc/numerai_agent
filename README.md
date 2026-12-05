@@ -69,7 +69,7 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 
 固定候補を使い、受付中の公開ラウンドの予測をローカルに保存し、候補・入力・予測を記録と照合できるようにした。ラウンド確定後の単日採点は、対象日と全銘柄の検証ラベルがそろう場合に実行する。手順は [予測の保存](.agent/prospective-live.md) と [確定後の採点](.agent/prospective-corr.md) を参照。
 
-段階8では、合成課題と既露出の実研究記録で２つの研究手順を予備比較した。選択ランナーの隔離構成では外向き通信のないLinux SDKを試行ごとに起動し、事前登録した生成入力と一致する場合にホスト側で計測する。評価者は保存したSDKログ・Docker設定と台帳で採点と観測使用量を再照合できる。確認課題の予約には事前登録した評価者の署名を要する。認証付きの使用量照合と独立したsuiteの検証が残っており、確認課題は未予約。[隔離した選択ランナー](.agent/meta-isolated-selection.md)・[選択記録の再照合](.agent/meta-selection-audit.md)・[評価者の署名](.agent/meta-evaluator-attestation.md)
+段階8では、合成課題と既露出の実研究記録で２つの研究手順を予備比較した。外向き通信のないLinux SDKで選択を実行し、評価者の署名を検証した後にだけ未使用の確認課題を読み込む経路を、模擬応答で試験した。評価者は保存したSDKログ、Docker設定、台帳から両段階の採点と観測使用量を再照合できる。実サービスの認証付き計測と、独立評価者による本番課題での正式比較は未実施。[確認ランナー](.agent/meta-confirmation-run.md)・[選択・確認記録の再照合](.agent/meta-selection-audit.md)・[評価者の署名](.agent/meta-evaluator-attestation.md)
 
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。
 

@@ -38,9 +38,11 @@
     python -m meta_research.suite_ledger <台帳> prepare-attestation <研究ID> selection <proof.json> <selection-payload.json>
     ssh-keygen -Y sign -f <評価側の署名鍵> -n numerai-agent-evaluation-attestation-v1 <selection-payload.json>
     python -m meta_research.suite_ledger <台帳> attest <研究ID> selection <proof.json> <selection-payload.json.sig>
-    python -m meta_research.suite_ledger <台帳> reserve <研究ID> confirmation <確認課題.json>
+    python -m meta_research.selection_run <台帳> <context.json> confirm <研究ID> <確認課題.json> <確認出力先>
 
 `prepare-attestation` は署名対象のバイト列を新規ファイルに書く。評価者は比較結果を検証した段階で必要な資料を保持する。署名の試験にはテスト専用の一時鍵を使い、実際の評価担当の秘密鍵、証拠、確認課題は評価側の保護された場所に置く。リポジトリの仮想環境で `python -m unittest discover -s tests -p "test_meta_suite_ledger.py" -v` を実行できる。
+
+確認ランナーが署名の照合、確認課題の読み込み、予約、実行を続けて行う。低水準の `reserve` は手動で予約する評価側の操作として残る。[確認ランナー](meta-confirmation-run.md)
 
 ## Validation and Acceptance
 

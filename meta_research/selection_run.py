@@ -1,4 +1,4 @@
-"""台帳に登録済みの選択課題で回答と使用量の観測下限を記録する。"""
+"""台帳に登録済みの選択・確認課題で回答と使用量を観測する。"""
 
 import argparse
 from contextlib import closing, nullcontext
@@ -85,7 +85,7 @@ def _bindings(context):
     root = Path(__file__).resolve().parents[1]
     files = (
         "meta_research/selection_run.py", "meta_research/selection_context.py", "meta_research/response_meter.py",
-        "orchestrator/session_log.py", "orchestrator/worker_deadline.py")
+        "meta_research/suite_ledger.py", "orchestrator/session_log.py", "orchestrator/worker_deadline.py")
     if context.get("isolation_image"):
         files = (*files, *SOURCES)
     implementation = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}
@@ -367,20 +367,42 @@ def snapshot_context(context_file, directory):
 
 def _check_meter_key(context):
     if context.get("meter_backend") == "openai" and not os.environ.get("NUMERAI_META_OPENAI_API_KEY"):
-        raise ValueError("metered OpenAI selection requires NUMERAI_META_OPENAI_API_KEY")
+        raise ValueError("metered OpenAI execution requires NUMERAI_META_OPENAI_API_KEY")
+
+
+def _check_registered_stage(ledger, study_id, stage, context):
+    methods, conditions = _bindings(context)
+    _check_meter_key(context)
+    plan, entry = ledger._plan(study_id, stage)
+    if stage == "confirmation" and plan.get("version") != 2:
+        raise ValueError("confirmation requires a preregistered evaluator attestation policy")
+    if "evaluation" in plan:
+        _check_evaluation_backend(context)
+    if (plan["methods"], plan["conditions"], plan["budget"], entry["suite"]["seeds"]) != (methods, conditions, BUDGET, [0]):
+        raise ValueError("runner conditions differ from registration")
 
 
 def run(ledger, study_id, selection, context, directory):
     cases, answers = _validated(selection)
-    methods, conditions = _bindings(context)
-    _check_meter_key(context)
-    plan, _ = ledger._plan(study_id, "selection")
-    if "evaluation" in plan:
-        _check_evaluation_backend(context)
-    if (plan["methods"], plan["conditions"], plan["budget"], plan["suites"]["selection"]["suite"]["seeds"]) != (
-            methods, conditions, BUDGET, [0]):
-        raise ValueError("runner conditions differ from registration")
+    _check_registered_stage(ledger, study_id, "selection", context)
 
+    def reserve():
+        return ledger.reserve(study_id, "selection", cases), cases, answers
+
+    return _run_stage(study_id, "selection", context, directory, reserve)
+
+
+def run_confirmation(ledger, study_id, confirmation_path, context, directory):
+    """評価側で署名の確認と予約を経て、未使用課題を実行する。"""
+    _check_registered_stage(ledger, study_id, "confirmation", context)
+
+    def reserve():
+        return ledger.reserve_confirmation(study_id, lambda: _validated(_read(confirmation_path)))
+
+    return _run_stage(study_id, "confirmation", context, directory, reserve)
+
+
+def _run_stage(study_id, stage, context, directory, reserve):
     directory = Path(directory).resolve()
     directory.mkdir(exist_ok=False)
     workspaces = directory / "workspaces"
@@ -388,21 +410,23 @@ def run(ledger, study_id, selection, context, directory):
     checkpoints = directory / "checkpoints"
     checkpoints.mkdir()
     output = directory / "report.json"
-    schedule = [("control", cases[0]), ("candidate", cases[0]), ("candidate", cases[1]), ("control", cases[1])]
-    entries = [{"method": method, "task_id": case["id"], "seed": 0, "status": "pending", "usage": None}
-               for method, case in schedule]
+    entries = []
     totals = {method: {"trials": 0, "observed_tokens": 0, "wall_seconds": 0.0} for method in METHODS}
-    report = {"study_id": study_id, "status": "preparing", "usage_complete": False, "eligible": False,
+    report = {"study_id": study_id, "stage": stage, "status": "preparing", "usage_complete": False, "eligible": False,
               "observations": entries, "totals": totals}
     meter_path = directory / "provider.sqlite"
     arms = {}
     response_ids = set()
     _write(output, report)
     try:
-        report["reservation"] = ledger.reserve(study_id, "selection", cases)
+        report["reservation"], cases, answers = reserve()
+        schedule = [("control", cases[0]), ("candidate", cases[0]), ("candidate", cases[1]), ("control", cases[1])]
+        entries.extend({"method": method, "task_id": case["id"], "seed": 0, "status": "pending", "usage": None}
+                       for method, case in schedule)
+        _write(output, report)
         if context["provider"] == LOCAL_PROVIDER:
             for method in METHODS:
-                arm = f"{study_id}:selection:{method}"
+                arm = f"{study_id}:{stage}:{method}"
                 _response_meter(meter_path, arm, context)
                 arms[method] = arm
             report["metering"] = {"backend": context["meter_backend"], "database": meter_path.name, "arms": arms}
@@ -450,7 +474,7 @@ def run(ledger, study_id, selection, context, directory):
                 entry["status"] = "observed_budget_exceeded"
                 break
     finally:
-        report["status"] = "observed" if all(entry["status"] == "observed" for entry in entries) else "incomplete"
+        report["status"] = "observed" if entries and all(entry["status"] == "observed" for entry in entries) else "incomplete"
         if "metering" in report:
             with closing(Registry(meter_path)) as registry:
                 budget = Budget(registry)
@@ -475,6 +499,10 @@ def main():
     run_args.add_argument("study_id")
     run_args.add_argument("selection")
     run_args.add_argument("directory")
+    confirmation_args = actions.add_parser("confirm")
+    confirmation_args.add_argument("study_id")
+    confirmation_args.add_argument("confirmation")
+    confirmation_args.add_argument("directory")
     args = parser.parse_args()
     context = _read(args.context)
     if args.action != "register" and context.get("meter_backend") == "fixture":
@@ -483,14 +511,21 @@ def main():
         snapshot_context(args.context, args.directory)
         print(str(Path(args.directory).resolve() / "context.json"))
         return
-    selection = _read(args.selection)
     with closing(SuiteLedger(args.database)) as ledger:
         if args.action == "register":
             evaluation = _read(args.evaluation) if args.evaluation is not None else None
-            print(register(ledger, selection, _read(args.confirmation), context, args.model_holdout_sha256,
+            print(register(ledger, _read(args.selection), _read(args.confirmation), context, args.model_holdout_sha256,
                            evaluation=evaluation))
             return
-        report = run(ledger, args.study_id, selection, context, args.directory)
+        if args.action == "confirm":
+            try:
+                report = run_confirmation(ledger, args.study_id, args.confirmation, context, args.directory)
+            except ValueError as exc:
+                parser.exit(1, f"confirmation could not start: {exc}\n")
+            except OSError:
+                parser.exit(1, "confirmation pack or output is unavailable\n")
+        else:
+            report = run(ledger, args.study_id, _read(args.selection), context, args.directory)
     print(_json({"status": report["status"], "totals": report["totals"]}))
     if report["status"] != "observed":
         raise SystemExit(1)

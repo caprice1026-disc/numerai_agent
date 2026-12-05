@@ -1,4 +1,4 @@
-"""選択比較の生成記録と予約額を、保存済みの台帳から読み取り専用で照合する。"""
+"""研究手順の生成記録と予約額を、保存済みの台帳から読み取り専用で照合する。"""
 
 from contextlib import closing
 import hashlib
@@ -116,12 +116,14 @@ def _audit(connection, arms, slots, model, limits, output_limit):
     return summary
 
 
-def audit_provider(path, study_id, arms, observations, *, model, token_budget, request_budget, output_limit):
+def audit_provider(path, study_id, arms, observations, *, model, token_budget, request_budget, output_limit,
+                   stage="selection"):
     """両手順の全要求を照合し、観測量と予約を差し引いた残枠を返す。
 
     供給元による証明の検証は呼び出し側で行う。
     """
-    if (not _hash(study_id) or arms != {method: f"{study_id}:selection:{method}" for method in _METHODS}
+    if (stage not in ("selection", "confirmation") or not _hash(study_id)
+            or arms != {method: f"{study_id}:{stage}:{method}" for method in _METHODS}
             or not isinstance(observations, list) or not isinstance(model, str) or not model.strip()
             or any(type(value) is not int or value <= 0 for value in (token_budget, request_budget, output_limit))
             or output_limit < 16):

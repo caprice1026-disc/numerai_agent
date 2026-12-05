@@ -5,7 +5,9 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
+from meta_research import suite_ledger
 from meta_research.shadow import CONDITION_KEYS
 from meta_research.evaluator_attestation import NAMESPACE, PROOF_FIELDS
 from meta_research.suite_ledger import SuiteLedger
@@ -124,11 +126,18 @@ class EvaluatorAttestationTests(SuiteLedgerFixture):
             control["observations"][0]["success"] = False
         return self.ledger.finish(study, "selection", control, candidate)
 
+    def _assert_pack_unread(self, study, message):
+        load_pack = Mock()
+        with self.assertRaisesRegex(ValueError, message):
+            self.ledger.reserve_confirmation(study, load_pack)
+        load_pack.assert_not_called()
+
     def test_authenticated_selection_opens_confirmation_once(self):
         study = self.ledger.register(**self.plan)
         self._finish_selection(study)
         with self.assertRaisesRegex(ValueError, "requires a verified evaluator attestation"):
             self.ledger.reserve(study, "confirmation", self.plan["confirmation"])
+        self._assert_pack_unread(study, "requires a verified evaluator attestation")
         signature = self._signed(study, "selection")
         saved = self.ledger.attest(study, "selection", self.proof, signature)
         self.assertEqual(saved, self.ledger.attest(study, "selection", self.proof, signature))
@@ -157,6 +166,70 @@ class EvaluatorAttestationTests(SuiteLedgerFixture):
             self.ledger.attest(study, "confirmation", self.proof, signature)
         self.ledger.attest(study, "confirmation", self.proof, self._signed(study, "confirmation"))
 
+    def test_confirmation_cli_checks_approval_before_opening_cases(self):
+        study = self.ledger.register(**self.plan)
+        self._finish_selection(study)
+        argv = ["suite_ledger", str(self.path), "reserve", study, "confirmation", "sealed.json"]
+        with patch("sys.argv", argv), patch.object(suite_ledger, "_read") as read:
+            with self.assertRaisesRegex(ValueError, "requires a verified evaluator attestation"):
+                suite_ledger.main()
+        read.assert_not_called()
+
+    def test_concurrent_confirmation_reservations_load_pack_only_once(self):
+        study = self.ledger.register(**self.plan)
+        self._finish_selection(study)
+        self.ledger.attest(study, "selection", self.proof, self._signed(study, "selection"))
+        barrier = threading.Barrier(2, timeout=10)
+        cases = self.plan["confirmation"]
+        answers = {cases[0]["id"]: {"choice": "A"}}
+        loads = []
+
+        def start():
+            ledger = SuiteLedger(self.path)
+            try:
+                def load_pack():
+                    self.assertTrue(ledger.connection.in_transaction)
+                    loads.append(True)
+                    return cases, answers
+
+                barrier.wait()
+                try:
+                    return ledger.reserve_confirmation(study, load_pack)
+                except ValueError as exc:
+                    return str(exc)
+            finally:
+                ledger.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(start), pool.submit(start)
+            outcomes = (first.result(timeout=15), second.result(timeout=15))
+        (reservation, released, key), = [item for item in outcomes if isinstance(item, tuple)]
+        self.assertIn("stage already reserved; it cannot be released again", outcomes)
+        self.assertEqual(loads, [True])
+        self.assertEqual(reservation["suite"]["task_ids"], [cases[0]["id"]])
+        self.assertEqual((released, key), (cases, answers))
+        self._assert_pack_unread(study, "cannot be released again")
+        self.ledger._verify_selection_for_confirmation(study)
+
+    def test_confirmation_loader_failure_and_case_mismatch_do_not_reserve(self):
+        study = self.ledger.register(**self.plan)
+        self._finish_selection(study)
+        self.ledger.attest(study, "selection", self.proof, self._signed(study, "selection"))
+        before = self.ledger._seen()
+        load_pack = Mock(side_effect=OSError("pack read failed"))
+        with self.assertRaisesRegex(OSError, "pack read failed"):
+            self.ledger.reserve_confirmation(study, load_pack)
+        load_pack.assert_called_once_with()
+        cases = self.plan["confirmation"]
+        wrong_cases = [dict(cases[0], input={"job": "changed"})]
+        with self.assertRaisesRegex(ValueError, "case content differs from registration"):
+            self.ledger.reserve_confirmation(study, lambda: (wrong_cases, {}))
+        self.assertEqual(self.ledger._seen(), before)
+        self.assertEqual(self.ledger.connection.execute("SELECT stage FROM stages").fetchall(), [("selection",)])
+        self.assertEqual(self.ledger.connection.execute("SELECT stage FROM stage_attestations").fetchall(), [("selection",)])
+        _, released, _ = self.ledger.reserve_confirmation(study, lambda: (cases, {}))
+        self.assertEqual(released, cases)
+
     def test_wrong_key_evidence_or_study_is_refused_without_consuming_confirmation(self):
         study = self.ledger.register(**self.plan)
         self._finish_selection(study)
@@ -180,6 +253,7 @@ class EvaluatorAttestationTests(SuiteLedgerFixture):
         self.ledger.attest(study, "selection", self.proof, self._signed(study, "selection"))
         with self.assertRaisesRegex(ValueError, "minimum candidate gain"):
             self.ledger.reserve(study, "confirmation", self.plan["confirmation"])
+        self._assert_pack_unread(study, "minimum candidate gain")
 
     def test_signed_selection_still_checks_late_exposure(self):
         study = self.ledger.register(**self.plan)
@@ -188,6 +262,7 @@ class EvaluatorAttestationTests(SuiteLedgerFixture):
         self.ledger.mark_exposed([dict(self.plan["confirmation"][0], id="renamed")])
         with self.assertRaisesRegex(ValueError, "became exposed"):
             self.ledger.reserve(study, "confirmation", self.plan["confirmation"])
+        self._assert_pack_unread(study, "became exposed")
 
     def test_same_study_in_a_separate_ledger_has_a_distinct_reservation(self):
         study = self.ledger.register(**self.plan)

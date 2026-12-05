@@ -158,33 +158,53 @@ class SuiteLedger:
             plan, entry = self._plan(study_id, stage)
             if _cases(cases) != entry["cases"]:
                 raise ValueError("case content differs from registration")
-            if self.connection.execute("SELECT 1 FROM stages WHERE study_id=? AND stage=?", (study_id, stage)).fetchone():
-                raise ValueError("stage already reserved; it cannot be released again")
-            if stage == "confirmation":
-                row = self.connection.execute("SELECT result FROM stages WHERE study_id=? AND stage='selection'", (study_id,)).fetchone()
-                selection = json.loads(row[0]) if row and row[0] else None
-                if (selection is None or not selection["control"]["constraint_clean"]
-                        or not selection["candidate"]["constraint_clean"]):
-                    raise ValueError("confirmation requires a completed selection without reported violations")
-                evaluation, attestation = self._attestation_state(study_id, "selection")
-                if attestation[2] is None:
-                    raise ValueError("confirmation requires a verified evaluator attestation")
-                stored = json.loads(attestation[2])
-                payload = evaluator_attestation.payload(study_id, "selection", attestation[0],
-                                                        _digest(selection), stored["proof"])
-                evaluator_attestation.verify(evaluation["public_key"], payload, stored["signature"])
-                gain = selection["candidate"]["success_count"] - selection["control"]["success_count"]
-                if gain < evaluation["minimum_candidate_gain"]:
-                    raise ValueError("selection did not meet the registered minimum candidate gain")
-            keys = _exposure_keys(entry["cases"])
-            if self._seen() & keys:
-                raise ValueError("case content or source became exposed before release")
-            self._record_exposure(keys)
-            self.connection.execute("INSERT INTO stages VALUES (?, ?, ?, NULL, NULL)", (study_id, stage, _now()))
-            if "evaluation" in plan:
-                self.connection.execute("INSERT INTO stage_attestations VALUES (?, ?, ?, NULL)",
-                                        (study_id, stage, secrets.token_hex(32)))
-            return _reservation(plan, entry)
+            keys = self._check_can_reserve(study_id, stage, entry)
+            return self._record_reservation(study_id, stage, plan, entry, keys)
+
+    def reserve_confirmation(self, study_id, load_pack):
+        """確認の開示条件を満たした後に、評価側の loader で課題と採点キーを読む。"""
+        with self._write():
+            plan, entry = self._plan(study_id, "confirmation")
+            keys = self._check_can_reserve(study_id, "confirmation", entry)
+            cases, answers = load_pack()
+            if _cases(cases) != entry["cases"]:
+                raise ValueError("case content differs from registration")
+            reservation = self._record_reservation(study_id, "confirmation", plan, entry, keys)
+        return reservation, cases, answers
+
+    def _check_can_reserve(self, study_id, stage, entry):
+        if self.connection.execute("SELECT 1 FROM stages WHERE study_id=? AND stage=?", (study_id, stage)).fetchone():
+            raise ValueError("stage already reserved; it cannot be released again")
+        if stage == "confirmation":
+            self._verify_selection_for_confirmation(study_id)
+        keys = _exposure_keys(entry["cases"])
+        if self._seen() & keys:
+            raise ValueError("case content or source became exposed before release")
+        return keys
+
+    def _verify_selection_for_confirmation(self, study_id):
+        row = self.connection.execute("SELECT result FROM stages WHERE study_id=? AND stage='selection'", (study_id,)).fetchone()
+        selection = json.loads(row[0]) if row and row[0] else None
+        if (selection is None or not selection["control"]["constraint_clean"]
+                or not selection["candidate"]["constraint_clean"]):
+            raise ValueError("confirmation requires a completed selection without reported violations")
+        evaluation, (challenge, _, attestation) = self._attestation_state(study_id, "selection")
+        if attestation is None:
+            raise ValueError("confirmation requires a verified evaluator attestation")
+        stored = json.loads(attestation)
+        payload = evaluator_attestation.payload(study_id, "selection", challenge, _digest(selection), stored["proof"])
+        evaluator_attestation.verify(evaluation["public_key"], payload, stored["signature"])
+        gain = selection["candidate"]["success_count"] - selection["control"]["success_count"]
+        if gain < evaluation["minimum_candidate_gain"]:
+            raise ValueError("selection did not meet the registered minimum candidate gain")
+
+    def _record_reservation(self, study_id, stage, plan, entry, keys):
+        self._record_exposure(keys)
+        self.connection.execute("INSERT INTO stages VALUES (?, ?, ?, NULL, NULL)", (study_id, stage, _now()))
+        if "evaluation" in plan:
+            self.connection.execute("INSERT INTO stage_attestations VALUES (?, ?, ?, NULL)",
+                                    (study_id, stage, secrets.token_hex(32)))
+        return _reservation(plan, entry)
 
     def finish(self, study_id, stage, control, candidate):
         with self._write():
@@ -270,7 +290,10 @@ def main():
             ledger.mark_exposed(_read(args.cases))
             result = {"exposure_recorded": True}
         elif args.action == "reserve":
-            result = ledger.reserve(args.study_id, args.stage, _read(args.cases))
+            if args.stage == "confirmation":
+                result, _, _ = ledger.reserve_confirmation(args.study_id, lambda: (_read(args.cases), None))
+            else:
+                result = ledger.reserve(args.study_id, args.stage, _read(args.cases))
         elif args.action == "finish":
             arms = _read(args.arms)
             result = ledger.finish(args.study_id, args.stage, arms["control"], arms["candidate"])

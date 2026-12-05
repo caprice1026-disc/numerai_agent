@@ -1,4 +1,4 @@
-"""隔離選択の採点と観測を、評価担当側の保存済み資料で再照合する。"""
+"""隔離比較の採点と観測を、評価担当側の保存済み資料で再照合する。"""
 
 import argparse
 from contextlib import closing
@@ -18,31 +18,39 @@ from orchestrator.session_log import _verify_log
 from registry.store import _json
 
 
-def _registered_selection(database, study_id, cases, context, report):
+def _registered_stage(database, study_id, cases, context, report, stage):
     methods, conditions = runner._bindings(context)
     with closing(SuiteLedger(database, read_only=True)) as ledger:
         ledger.connection.execute("BEGIN")
-        plan, selection = ledger._plan(study_id, "selection")
+        plan, entry = ledger._plan(study_id, stage)
         if (plan["version"] not in (1, 2) or plan["methods"] != methods or plan["conditions"] != conditions
-                or plan["budget"] != runner.BUDGET or selection["suite"]["seeds"] != [0]
-                or selection["cases"] != _cases(cases) or report["reservation"] != _reservation(plan, selection)):
-            raise ValueError("selection evidence differs from registration")
+                or plan["budget"] != runner.BUDGET or entry["suite"]["seeds"] != [0]
+                or entry["cases"] != _cases(cases) or report["reservation"] != _reservation(plan, entry)):
+            raise ValueError(f"{stage} evidence differs from registration")
         if plan["version"] == 2:
             runner._check_evaluation_backend(context)
-        stages = ledger.connection.execute(
-            "SELECT stage, reserved_at, result, completed_at FROM stages WHERE study_id=?", (study_id,)).fetchall()
-        if (len(stages) != 1 or stages[0][0] != "selection" or not stages[0][1] or stages[0][2:] != (None, None)):
-            raise ValueError("audit requires a pending selection and unopened confirmation")
-        attestations = ledger.connection.execute(
-            "SELECT stage, challenge, attestation FROM stage_attestations WHERE study_id=?", (study_id,)).fetchall()
+        stages = {name: (reserved, result, completed) for name, reserved, result, completed in ledger.connection.execute(
+            "SELECT stage, reserved_at, result, completed_at FROM stages WHERE study_id=?", (study_id,))}
+        expected_stages = {"selection"} if stage == "selection" else {"selection", "confirmation"}
+        if set(stages) != expected_stages or not stages[stage][0] or stages[stage][1:] != (None, None):
+            raise ValueError(f"audit requires a pending {stage} with the registered stage order")
+        attestations = {name: (challenge, proof) for name, challenge, proof in ledger.connection.execute(
+            "SELECT stage, challenge, attestation FROM stage_attestations WHERE study_id=?", (study_id,))}
         if (plan["version"] == 1 and attestations) or (plan["version"] == 2 and (
-                len(attestations) != 1 or attestations[0][0] != "selection" or not _hash(attestations[0][1])
-                or attestations[0][2] is not None)):
-            raise ValueError("evaluator state differs from the pending selection")
+                set(attestations) != expected_stages or not all(_hash(record[0]) for record in attestations.values())
+                or attestations[stage][1] is not None)):
+            raise ValueError(f"evaluator state differs from the pending {stage}")
+        if stage == "confirmation":
+            if plan["version"] != 2 or not all(stages["selection"]) or attestations["selection"][1] is None:
+                raise ValueError("confirmation audit requires a completed and attested selection")
+            ledger._verify_selection_for_confirmation(study_id)
         seen = ledger._seen()
-        if (not _exposure_keys(selection["cases"]) <= seen
-                or _exposure_keys(plan["suites"]["confirmation"]["cases"]) & seen):
-            raise ValueError("registered case exposure differs from a selection-only run")
+        selected = _exposure_keys(plan["suites"]["selection"]["cases"])
+        confirmed = _exposure_keys(plan["suites"]["confirmation"]["cases"])
+        if (not selected <= seen or (stage == "selection" and confirmed & seen)
+                or (stage == "confirmation" and not confirmed <= seen)):
+            raise ValueError(f"registered case exposure differs from the {stage} run")
+        return "confirmation" in stages
 
 
 def _execution_record(row, context, workspace, prompt, answer):
@@ -77,11 +85,11 @@ def _execution_record(row, context, workspace, prompt, answer):
     return {"session_log_sha256": log_sha256, "boundary_sha256": row["boundary_sha256"], "sources_sha256": sources_sha256}
 
 
-def _observations(report, context, root, cases, answers):
+def _observations(report, context, root, cases, answers, stage):
     rows = report["observations"]
     schedule = [("control", cases[0]), ("candidate", cases[0]), ("candidate", cases[1]), ("control", cases[1])]
     if not isinstance(rows, list) or len(rows) != len(schedule):
-        raise ValueError("selection report does not contain the complete paired trials")
+        raise ValueError(f"{stage} report does not contain the complete paired trials")
     totals = {method: {"trials": 0, "successes": 0, "observed_tokens": 0, "wall_seconds": 0.0}
               for method in runner.METHODS}
     evidence = []
@@ -91,7 +99,7 @@ def _observations(report, context, root, cases, answers):
         if (row["method"] != method or row["task_id"] != name or type(row["seed"]) is not int or row["seed"] != 0
                 or row["status"] != "observed" or row["checkpoint"] != f"checkpoints/{index}.json"
                 or row["thread_id"] in threads or row["turn_id"] in turns):
-            raise ValueError("unexpected or repeated selection trial")
+            raise ValueError(f"unexpected or repeated {stage} trial")
         threads.add(row["thread_id"])
         turns.add(row["turn_id"])
         answer = row["answer"]
@@ -116,41 +124,44 @@ def _observations(report, context, root, cases, answers):
     reported_totals = {method: {key: value for key, value in total.items() if key != "successes"}
                        for method, total in totals.items()}
     if any(total["wall_seconds"] > runner.BUDGET["wall_seconds"] for total in totals.values()) or reported_totals != report["totals"]:
-        raise ValueError("reported selection totals differ from the trials or their wall budget")
+        raise ValueError(f"reported {stage} totals differ from the trials or their wall budget")
     return rows, totals, _digest(evidence)
 
 
-def audit_selection(database, study_id, selection, context, directory):
-    """選択済みの証拠を再照合し、保護された本文を含まない集計を返す。"""
+def audit_selection(database, study_id, selection, context, directory, *, stage="selection"):
+    """指定段階の証拠を再照合し、保護された本文を含まない集計を返す。"""
+    if stage not in ("selection", "confirmation"):
+        raise ValueError("unknown study stage")
     if not _hash(study_id) or not isinstance(context, dict) or not context.get("isolation_image"):
-        raise ValueError("audit requires a registered isolated selection")
+        raise ValueError(f"audit requires a registered isolated {stage}")
     try:
         root = Path(directory).resolve(strict=True)
         raw = (root / "report.json").read_bytes()
         report = json.loads(raw)
-        if (report["study_id"] != study_id or report["status"] != "observed" or report["usage_complete"] is not False
-                or report["eligible"] is not False):
-            raise ValueError("audit requires an observed selection report awaiting independent evaluation")
+        if (report["study_id"] != study_id or report.get("stage", "selection") != stage
+                or report["status"] != "observed" or report["usage_complete"] is not False or report["eligible"] is not False):
+            raise ValueError(f"audit requires an observed {stage} report awaiting independent evaluation")
         cases, answers = runner._validated(selection)
-        _registered_selection(database, study_id, cases, context, report)
-        rows, totals, execution_sha256 = _observations(report, context, root, cases, answers)
-        arms = {method: f"{study_id}:selection:{method}" for method in runner.METHODS}
+        confirmation_reserved = _registered_stage(database, study_id, cases, context, report, stage)
+        rows, totals, execution_sha256 = _observations(report, context, root, cases, answers, stage)
+        arms = {method: f"{study_id}:{stage}:{method}" for method in runner.METHODS}
         provider = audit_provider(root / "provider.sqlite", study_id, arms, rows, model=context["model"],
                                   token_budget=runner.BUDGET["llm_tokens"], request_budget=runner.BUDGET["max_trials"],
-                                  output_limit=runner.METER_OUTPUT_LIMIT)
+                                  output_limit=runner.METER_OUTPUT_LIMIT, stage=stage)
         metering = {"backend": context["meter_backend"], "database": "provider.sqlite", "arms": arms,
                     "remaining": {method: summary["remaining"] for method, summary in provider.items()}}
         if report["metering"] != metering or any(summary["observed_tokens"] != totals[method]["observed_tokens"]
                                                 or summary["requests"] != totals[method]["trials"]
                                                 for method, summary in provider.items()):
-            raise ValueError("provider totals differ from the isolated selection report")
+            raise ValueError(f"provider totals differ from the isolated {stage} report")
         for method, summary in provider.items():
             totals[method]["remaining_reservable"] = summary["remaining"]
-        return {"version": 1, "study_id": study_id, "report_sha256": hashlib.sha256(raw).hexdigest(),
+        return {"version": 1, "study_id": study_id, "stage": stage, "report_sha256": hashlib.sha256(raw).hexdigest(),
                 "context_sha256": _digest(context), "execution_sha256": execution_sha256,
                 "recorded_meter_backend": context["meter_backend"], "totals": totals,
                 "candidate_gain": totals["candidate"]["successes"] - totals["control"]["successes"],
-                "status": "reconciled", "usage_complete": False, "eligible": False, "confirmation_reserved": False}
+                "status": "reconciled", "usage_complete": False, "eligible": False,
+                "confirmation_reserved": confirmation_reserved}
     except (OSError, sqlite3.Error, KeyError, IndexError, TypeError) as exc:
         raise ValueError("selection audit evidence could not be read") from exc
 
@@ -159,14 +170,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("database")
     parser.add_argument("study_id")
-    parser.add_argument("selection")
+    parser.add_argument("cases")
     parser.add_argument("context")
     parser.add_argument("directory")
+    parser.add_argument("--stage", choices=("selection", "confirmation"), default="selection")
     args = parser.parse_args()
     try:
-        result = audit_selection(args.database, args.study_id, _read(args.selection), _read(args.context), args.directory)
+        result = audit_selection(args.database, args.study_id, _read(args.cases), _read(args.context), args.directory,
+                                 stage=args.stage)
     except (OSError, ValueError) as exc:
-        parser.exit(1, f"selection audit failed: {exc}\n")
+        parser.exit(1, f"{args.stage} audit failed: {exc}\n")
     print(_json(result))
 
 

@@ -1,5 +1,6 @@
 meta_research/selection_run.py text eol=lf
 meta_research/selection_context.py text eol=lf
+meta_research/suite_ledger.py text eol=lf
 meta_research/response_meter.py text eol=lf
 meta_research/meter_isolation.py text eol=lf
 orchestrator/budget.py text eol=lf
