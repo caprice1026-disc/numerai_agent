@@ -1,0 +1,139 @@
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from meta_research.response_meter import BudgetRefused, ResponseMeter
+from orchestrator.budget import Budget
+from registry.store import Registry, _json
+
+
+MODEL = "gpt-6.2-sol"
+REQUEST = {"model": MODEL, "store": False, "stream": True,
+           "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Return zero."}]}]}
+
+
+def response(input_tokens=37, output_tokens=7):
+    message = {"type": "message", "id": "msg_fixture", "role": "assistant", "status": "completed",
+               "content": [{"type": "output_text", "text": '{"result":0}', "annotations": [], "logprobs": []}]}
+    usage = {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens,
+             "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}
+    terminal = {"id": "resp_fixture", "status": "completed", "model": MODEL, "usage": usage}
+    events = [{"type": "response.created", "response": {"id": terminal["id"], "status": "in_progress"}},
+              {"type": "response.output_item.done", "item": message, "output_index": 0},
+              {"type": "response.completed", "response": terminal}]
+    return "".join(f"data: {_json(event)}\n\n" for event in events).encode("utf-8")
+
+
+class FixtureProvider:
+    def __init__(self):
+        self.counted = []
+        self.sent = []
+        self.output = response()
+        self.check = None
+
+    def count(self, body, _):
+        self.counted.append(body)
+        return 37
+
+    def generate(self, body, request_id):
+        self.sent.append(body)
+        if self.check:
+            self.check(body, request_id)
+        if isinstance(self.output, Exception):
+            raise self.output
+        return self.output
+
+
+class MeterTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / "ledger.sqlite"
+        self.provider = FixtureProvider()
+        self.meter = ResponseMeter(self.path, "arm", model=MODEL, token_budget=53, request_budget=2, output_limit=16,
+                                   upstream=self.provider)
+
+    def test_reserves_both_resources_before_generation_and_refuses_one_more(self):
+        def inside_send(body, request_id):
+            with closing(Registry(self.path)) as registry:
+                record = registry.get_attempt(request_id)
+                self.assertEqual(record["status"], "running")
+                fingerprint = hashlib.sha256(_json(body).encode("utf-8")).hexdigest()
+                self.assertEqual(record["external_job_id"], f"{request_id}:{fingerprint}")
+                self.assertEqual(Budget(registry).remaining("arm"), {"llm_tokens": 0, "requests": 1})
+
+        self.provider.check = inside_send
+        self.assertEqual(self.meter.send(REQUEST), self.provider.output)
+        self.assertEqual(self.provider.sent[0], {**self.provider.counted[0], "stream": True, "store": False,
+                                                "max_output_tokens": 16})
+        with self.assertRaisesRegex(BudgetRefused, "budget exceeded"):
+            self.meter.send(REQUEST)
+        self.assertEqual(len(self.provider.sent), 1)
+        with closing(Registry(self.path)) as registry:
+            saved, = registry.connection.execute("SELECT result FROM attempts WHERE status='succeeded'").fetchone()
+            self.assertEqual(json.loads(saved)["total_tokens"], 44)
+
+    def test_missing_response_keeps_reservation_and_prevents_retry_after_restart(self):
+        self.provider.output = OSError("fixture connection lost")
+        with self.assertRaises(OSError):
+            self.meter.send(REQUEST)
+        reopened = ResponseMeter(self.path, "arm", model=MODEL, token_budget=53, request_budget=2, output_limit=16,
+                                 upstream=self.provider)
+        with self.assertRaisesRegex(BudgetRefused, "unresolved usage"):
+            reopened.send(REQUEST)
+        with closing(Registry(self.path)) as registry:
+            self.assertEqual(Budget(registry).remaining("arm"), {"llm_tokens": 0, "requests": 1})
+            self.assertEqual(registry.connection.execute("SELECT actual_json FROM budget_reservations").fetchone(), (None,))
+        self.assertEqual(len(self.provider.sent), 1)
+
+    def test_overrun_is_recorded_and_stops_new_requests(self):
+        self.provider.output = response(output_tokens=17)
+        with self.assertRaisesRegex(ValueError, "differs from its admitted bound"):
+            self.meter.send(REQUEST)
+        with closing(Registry(self.path)) as registry:
+            self.assertEqual(Budget(registry).remaining("arm"), {"llm_tokens": -1, "requests": 1})
+        with self.assertRaises(BudgetRefused):
+            self.meter.send(REQUEST)
+        self.assertEqual(len(self.provider.sent), 1)
+
+    def test_output_limit_and_input_count_can_refuse_before_generation(self):
+        request = dict(REQUEST, max_output_tokens=33)
+        with self.assertRaisesRegex(BudgetRefused, "budget exceeded"):
+            meter = ResponseMeter(self.path, "other-arm", model=MODEL, token_budget=60, request_budget=2,
+                                  output_limit=40, upstream=self.provider)
+            meter.send(request)
+        self.assertEqual(len(self.provider.counted), 1)
+        self.assertEqual(self.provider.sent, [])
+
+    def test_duplicate_provider_response_preserves_both_reservations(self):
+        meter = ResponseMeter(self.path, "other-arm", model=MODEL, token_budget=159, request_budget=3, output_limit=16,
+                              upstream=self.provider)
+        meter.send(REQUEST)
+        with self.assertRaisesRegex(ValueError, "repeated a response identity"):
+            meter.send(REQUEST)
+        with self.assertRaises(BudgetRefused):
+            meter.send(REQUEST)
+        with closing(Registry(self.path)) as registry:
+            self.assertEqual(Budget(registry).remaining("other-arm"), {"llm_tokens": 53, "requests": 1})
+        self.assertEqual(len(self.provider.sent), 2)
+
+    def test_refuses_server_side_conversation_and_tools_before_counting(self):
+        for request in (dict(REQUEST, previous_response_id="resp_unknown"), dict(REQUEST, tools=[{"type": "web_search"}])):
+            with self.assertRaises(BudgetRefused):
+                self.meter.send(request)
+        self.assertEqual(self.provider.counted, [])
+        self.assertEqual(self.provider.sent, [])
+
+    @unittest.skipUnless(os.getenv("NUMERAI_TEST_META_PROVIDER") == "1", "local Codex provider integration is opt-in")
+    def test_sdk_uses_the_meter_and_cannot_send_after_exhaustion(self):
+        from meta_research.meter_probe import exercise_sdk
+
+        self.assertEqual(exercise_sdk(self.path.parent / "allowed", self.meter),
+                         {"input_tokens": 37, "output_tokens": 7, "total_tokens": 44})
+        with self.assertRaises(RuntimeError):
+            exercise_sdk(self.path.parent / "blocked", self.meter)
+        self.assertEqual(len(self.provider.sent), 1)
