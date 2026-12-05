@@ -10,3 +10,6 @@ orchestrator/session_log.py text eol=lf
 orchestrator/thread_usage.py text eol=lf
 orchestrator/worker_deadline.py text eol=lf
 registry/store.py text eol=lf
+evaluation/scorer.py text eol=lf
+orchestrator/prospective_corr.py text eol=lf
+orchestrator/prospective_pair_score.py text eol=lf
