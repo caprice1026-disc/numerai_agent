@@ -95,7 +95,7 @@ def _check_dates(frame, expected):
 
 
 def _check_predictions(payload, live, round_info):
-    prediction = pd.read_csv(BytesIO(payload), dtype={"numerai_ticker": str})
+    prediction = pd.read_csv(BytesIO(payload), dtype={"numerai_ticker": str}, keep_default_na=False)
     if (set(prediction.columns) != {*KEYS, "prediction"} or prediction.columns.size != 3
             or len(prediction) != len(live) or prediction["numerai_ticker"].duplicated().any()
             or set(prediction["numerai_ticker"]) != set(live["numerai_ticker"])):

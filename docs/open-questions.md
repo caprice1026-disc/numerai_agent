@@ -18,7 +18,7 @@
 | ID | 論点 | 現時点の理解 | 確認方法・完了条件 | 必要な段階 |
 |---|---|---|---|---|
 | Q07 | 実際のdataset snapshot | v6.0の固定学習部分とラウンド1413のliveデータを実測 | 長期のsnapshot取得と配布schema差への対応を確認 | Phase 2 |
-| Q08 | targetの利用可能時刻 | ラウンド1413の受付中に全target列がnullであることと、公開APIの解決予定を確認 | `label_start/end/available_at` の意味と実際の成熟ラベル取得時刻を確定。不明なら保守的に除外 | Phase 2 |
+| Q08 | targetの利用可能時刻 | ラウンド1413は未確定。確定後に同日・全銘柄の validation ラベルが公開されるか未確認 | `label_start/end/available_at` の意味、実際の成熟ラベル取得時刻と対象日・銘柄の完全一致を確認 | Phase 2 |
 | Q09 | Train/Validation/Holdoutの実期間 | 4段階の役割は採用。日付境界は未決定 | coverage、成熟度、既閲覧履歴、label重複を確認して固定 | Phase 2/6 |
 | Q10 | 市場レジーム | 事前の連続期間別評価から始める案 | 境界・外部データ・as-of規則を結果を見る前に確定 | Phase 2 |
 | Q11 | baselineの学習条件 | 自前の同fold LightGBMを主比較とする案 | features、seed、学習回数、early stopping、再現許容差を固定 | Phase 3 |
