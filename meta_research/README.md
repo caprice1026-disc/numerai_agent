@@ -6,6 +6,8 @@
 
 `research_evidence` は既露出の実研究 trial の baseline と候補について、保存モデル・予測・入力・完了 job と scorer を再照合し、開発用の限定要約を作る。未使用 suite や使用量の完全性は証明しない。[検証範囲と実行結果](../.agent/meta-research-evidence.md)を参照。
 
+`real_case_shadow` は上記の既露出 evidence を同じ課題として新規独立 session に渡し、２種類の手順を予備比較する。[条件と実行結果](../.agent/meta-real-case-shadow.md)を参照。１課題の予備比較であり、候補の自動採用はしない。
+
 探索戦略、prompt、memory検索、Skillsの改善案と比較を保存する。
 
 基礎ループの後に導入する。固定評価・権限・予算は自己変更対象外で、比較は別suite・同一予算で行う。
