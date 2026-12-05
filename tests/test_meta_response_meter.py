@@ -4,10 +4,15 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
-from meta_research.response_meter import BudgetRefused, ResponseMeter
+from meta_research import response_meter
+from meta_research.response_meter import BudgetRefused, GenerationSlot, ResponseMeter
 from orchestrator.budget import Budget
+from orchestrator.sdk_probe import SCHEMA
 from registry.store import Registry, _json
 
 
@@ -16,12 +21,14 @@ REQUEST = {"model": MODEL, "store": False, "stream": True,
            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Return zero."}]}]}
 
 
-def response(input_tokens=37, output_tokens=7):
+def response(input_tokens=37, output_tokens=7, *, answer=None, response_id="resp_fixture"):
+    if answer is None:
+        answer = {"result": 0}
     message = {"type": "message", "id": "msg_fixture", "role": "assistant", "status": "completed",
-               "content": [{"type": "output_text", "text": '{"result":0}', "annotations": [], "logprobs": []}]}
+               "content": [{"type": "output_text", "text": _json(answer), "annotations": [], "logprobs": []}]}
     usage = {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens,
              "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}
-    terminal = {"id": "resp_fixture", "status": "completed", "model": MODEL, "usage": usage}
+    terminal = {"id": response_id, "status": "completed", "model": MODEL, "usage": usage}
     events = [{"type": "response.created", "response": {"id": terminal["id"], "status": "in_progress"}},
               {"type": "response.output_item.done", "item": message, "output_index": 0},
               {"type": "response.completed", "response": terminal}]
@@ -127,6 +134,41 @@ class MeterTests(unittest.TestCase):
                 self.meter.send(request)
         self.assertEqual(self.provider.counted, [])
         self.assertEqual(self.provider.sent, [])
+
+    def test_slot_binds_prompt_schema_and_attempt_before_sending(self):
+        slot = GenerationSlot("fixed-trial", "Return zero.", SCHEMA, time.monotonic() + 5)
+        schema = {"format": {"type": "json_schema", "strict": True, "schema": SCHEMA}}
+        for bad in (REQUEST, dict(REQUEST, text=schema, input=[{"type": "message", "role": "user",
+                                                                 "content": [{"type": "input_text", "text": "wrong"}]}])):
+            with self.assertRaisesRegex(BudgetRefused, "prompt or schema"):
+                self.meter.send(bad, slot=slot)
+        self.assertEqual(self.provider.counted, [])
+        self.meter.send(dict(REQUEST, text=schema), slot=slot)
+        with self.assertRaisesRegex(BudgetRefused, "already consumed"):
+            self.meter.send(dict(REQUEST, text=schema), slot=slot)
+        self.assertEqual(len(self.provider.sent), 1)
+
+    def test_slot_deadline_during_count_prevents_generation(self):
+        request = dict(REQUEST, text={"format": {"type": "json_schema", "strict": True, "schema": SCHEMA}})
+        slot = GenerationSlot("short-slot", "Return zero.", SCHEMA, 1)
+        with patch.object(response_meter, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 2]))):
+            with self.assertRaisesRegex(BudgetRefused, "deadline elapsed"):
+                self.meter.send(request, slot=slot)
+        self.assertEqual(self.provider.sent, [])
+        with closing(Registry(self.path)) as registry:
+            self.assertEqual(Budget(registry).remaining("arm"), {"llm_tokens": 53, "requests": 2})
+
+    def test_late_terminal_usage_is_retained_without_accepting_the_response(self):
+        request = dict(REQUEST, text={"format": {"type": "json_schema", "strict": True, "schema": SCHEMA}})
+        slot = GenerationSlot("late-slot", "Return zero.", SCHEMA, 1)
+        with patch.object(response_meter, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 0, 2]))):
+            with self.assertRaisesRegex(BudgetRefused, "response arrived after"):
+                self.meter.send(request, slot=slot)
+        with closing(Registry(self.path)) as registry:
+            row = registry.get_attempt(slot.id)
+            self.assertEqual(row["status"], "interrupted")
+            self.assertEqual(row["result"]["total_tokens"], 44)
+            self.assertEqual(Budget(registry).remaining("arm"), {"llm_tokens": 0, "requests": 1})
 
     @unittest.skipUnless(os.getenv("NUMERAI_TEST_META_PROVIDER") == "1", "local Codex provider integration is opt-in")
     def test_sdk_uses_the_meter_and_cannot_send_after_exhaustion(self):

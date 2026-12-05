@@ -32,7 +32,8 @@ class SelectionContextTests(unittest.TestCase):
                                f"<root>{workspace}</root>\n</environment_context>")
                 messages = [
                     {"type": "additional_tools", "role": "developer", "tools": [{"name": tool}]},
-                    {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": guidance}]},
+                    {"type": "message", "role": "developer",
+                     "content": [{"type": "input_text", "text": f"{guidance} under {workspace.resolve().as_posix()}"}]},
                     {"type": "message", "role": "user", "content": [{"type": "input_text", "text": environment}]},
                     {"type": "message", "role": "user", "content": [{"type": "input_text", "text": request}],
                      "internal_chat_message_metadata_passthrough": {"create_time": len(request), "turn_id": name}},

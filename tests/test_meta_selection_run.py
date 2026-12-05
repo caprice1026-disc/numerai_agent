@@ -136,7 +136,7 @@ class SelectionRunTests(unittest.TestCase):
               patch.object(selection_run, "_verify_preflight", return_value=self.context),
               patch.object(selection_run, "verify_mcp_scope"), patch.object(selection_run, "verify_thread_identity", return_value={}),
               patch.object(selection_run, "instruction_sources_sha256", return_value=self.context["instruction_sources_sha256"]),
-              patch.object(selection_run, "run_turn", return_value=SimpleNamespace(usage=None)),
+              patch.object(selection_run, "run_turn", return_value=SimpleNamespace(usage=None, id="synthetic-turn")),
               patch.object(selection_run, "_response", return_value={"choice": "A"}),
               patch.object(selection_run, "collect_tree", return_value=usage)):
             client.return_value.__enter__.return_value._client.thread_start.return_value.thread.id = "synthetic-thread"

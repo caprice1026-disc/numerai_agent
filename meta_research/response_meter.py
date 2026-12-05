@@ -1,12 +1,14 @@
 """単一ターンのResponses要求を送信前に予約する。"""
 
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 import hashlib
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import secrets
 from threading import Thread
+import time
 import uuid
 
 from orchestrator.budget import Budget
@@ -18,10 +20,46 @@ SDK_KEYS = INPUT_KEYS | {"client_metadata", "include", "parallel_tool_calls", "p
                          "store", "stream", "tool_choice", "tools", "max_output_tokens"}
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+LOCAL_PROVIDER = "local_meter"
+
+
+def provider_overrides(overrides, model, url):
+    prefix = f"model_providers.{LOCAL_PROVIDER}"
+    return tuple(option for option in overrides if not option.startswith("mcp_servers.")) + (
+        f'{prefix}.name="Controlled Responses"', f"{prefix}.base_url={_json(url)}",
+        f'{prefix}.wire_api="responses"', f"{prefix}.requires_openai_auth=false",
+        f"{prefix}.supports_websockets=false", f"{prefix}.request_max_retries=0", f"{prefix}.stream_max_retries=0",
+        f"model_provider={_json(LOCAL_PROVIDER)}", f"model={_json(model)}", "mcp_servers={}",
+    )
+
+
+def provider_environment(home):
+    return {"CODEX_HOME": str(home), "OPENAI_API_KEY": "", "NUMERAI_META_OPENAI_API_KEY": ""}
 
 
 class BudgetRefused(ValueError):
     """送信を拒否した。"""
+
+
+@dataclass(frozen=True)
+class GenerationSlot:
+    id: str
+    prompt: str
+    schema: dict
+    deadline: float
+
+    def require_time(self):
+        if time.monotonic() >= self.deadline:
+            raise BudgetRefused("trial deadline elapsed")
+
+    def verify(self, payload):
+        self.require_time()
+        prompts = [part["text"] for item in payload["input"] if item["role"] == "user" for part in item["content"]]
+        text = payload.get("text")
+        output_format = text.get("format") if isinstance(text, dict) else None
+        if (prompts.count(self.prompt) != 1 or not isinstance(output_format, dict) or output_format.get("type") != "json_schema"
+                or output_format.get("strict") is not True or output_format.get("schema") != self.schema):
+            raise BudgetRefused("generation differs from the registered prompt or schema")
 
 
 def _payload(body, model, cap):
@@ -123,14 +161,18 @@ class ResponseMeter:
             registry.register_trial(study_arm, {"kind": "prompt-only response meter", "model": model, "output_limit": output_limit})
             Budget(registry).configure(study_arm, {"llm_tokens": token_budget, "requests": request_budget})
 
-    def send(self, request):
+    def send(self, request, *, slot=None):
         counted, limit = _payload(request, self.model, self.output_limit)
-        request_id = uuid.uuid4().hex
+        if slot is not None:
+            slot.verify(counted)
+        request_id = uuid.uuid4().hex if slot is None else slot.id
         outbound = {**counted, "stream": True, "store": False, "max_output_tokens": limit}
         fingerprint = hashlib.sha256(_json(outbound).encode("utf-8")).hexdigest()
         dispatch_key = f"{request_id}:{fingerprint}"
         with closing(Registry(self.path)) as registry:
             ledger = Budget(registry)
+            if slot is not None and registry.connection.execute("SELECT 1 FROM attempts WHERE attempt_id=?", (request_id,)).fetchone():
+                raise BudgetRefused("generation slot already consumed")
             registry.reserve_attempt(request_id, request_id, self.study_arm, "provider-request", dispatch_key)
             prior_failure = registry.connection.execute(
                 "SELECT 1 FROM attempts WHERE trial_id=? AND stage='provider-request' AND status IN ('failed', 'interrupted') LIMIT 1",
@@ -144,6 +186,8 @@ class ResponseMeter:
                 tokens = self.upstream.count(counted, request_id)
                 if type(tokens) is not int or tokens <= 0:
                     raise ValueError("provider input token count is missing")
+                if slot is not None:
+                    slot.require_time()
             except Exception:
                 registry.finish_attempt(request_id, "cancelled", {"reason": "input count could not be verified"})
                 raise
@@ -156,6 +200,8 @@ class ResponseMeter:
                 raise RuntimeError("generation already started")
             commitment = {"input_count": tokens, "output_limit": limit, "request_sha256": fingerprint}
             try:
+                if slot is not None:
+                    slot.require_time()
                 data = self.upstream.generate(outbound, request_id)
                 evidence = _terminal_usage(data, self.model)
             except Exception:
@@ -172,12 +218,15 @@ class ResponseMeter:
             if evidence["input_tokens"] != tokens or evidence["output_tokens"] > limit:
                 registry.finish_attempt(request_id, "failed", evidence)
                 raise ValueError("provider usage differs from its admitted bound")
+            if slot is not None and time.monotonic() >= slot.deadline:
+                registry.finish_attempt(request_id, "interrupted", evidence)
+                raise BudgetRefused("terminal response arrived after the trial deadline")
             registry.finish_attempt(request_id, "succeeded", evidence)
             return data
 
 
 @contextmanager
-def metered_endpoint(meter):
+def metered_endpoint(meter, *, slot=None):
     path = "/" + secrets.token_urlsafe(24) + "/v1"
 
     class Handler(BaseHTTPRequestHandler):
@@ -202,7 +251,7 @@ def metered_endpoint(meter):
                 self.send_error(400)
                 return
             try:
-                data = meter.send(request)
+                data = meter.send(request, slot=slot)
             except BudgetRefused:
                 self.send_error(429, "generation was not admitted")
                 return

@@ -1,3 +1,4 @@
 meta_research/selection_run.py text eol=lf
 meta_research/selection_context.py text eol=lf
+meta_research/response_meter.py text eol=lf
 orchestrator/worker_deadline.py text eol=lf

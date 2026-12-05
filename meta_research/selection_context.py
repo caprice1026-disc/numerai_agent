@@ -28,7 +28,8 @@ def initial_input_sha256(path, request, workspace, log_sha256):
     if len(metadata) != 1 or not isinstance(metadata[0].get("base_instructions"), dict):
         raise ValueError("session log has no unique base instructions")
     cwd = metadata[0]["cwd"]
-    if Path(cwd).resolve(strict=True) != workspace.resolve(strict=True):
+    workspace = workspace.resolve(strict=True)
+    if Path(cwd).resolve(strict=True) != workspace:
         raise ValueError("session log is for a different workspace")
     messages = []
     requests = 0
@@ -60,6 +61,8 @@ def initial_input_sha256(path, request, workspace, log_sha256):
                 if f"<cwd>{cwd}</cwd>" not in text:
                     raise ValueError("environment input is for a different workspace")
                 part["text"] = text.replace(cwd, "[trial-workspace]")
+            elif role == "developer":
+                part["text"] = text.replace(workspace.as_posix(), "[trial-workspace]")
         messages.append(item)
     if requests != 1:
         raise ValueError("session input does not contain exactly one copy of the request")

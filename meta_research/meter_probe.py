@@ -8,7 +8,8 @@ from pathlib import Path
 
 from openai_codex import ApprovalMode, Codex, CodexConfig, Sandbox
 
-from meta_research.response_meter import OpenAIResponses, ResponseMeter, metered_endpoint
+from meta_research.response_meter import LOCAL_PROVIDER, OpenAIResponses, ResponseMeter, metered_endpoint
+from meta_research.response_meter import provider_environment, provider_overrides
 from orchestrator.sdk_probe import RESTRICTED_CONFIG, run_turn, verify_mcp_scope
 from registry.store import Registry, _json
 
@@ -18,23 +19,15 @@ def exercise_sdk(directory, meter):
     root.mkdir(exist_ok=False)
     home = root / "local-provider-home"
     home.mkdir()
-    restricted = tuple(setting for setting in RESTRICTED_CONFIG if not setting.startswith("mcp_servers."))
-    prefix = "model_providers.local_meter"
     with metered_endpoint(meter) as url:
-        options = restricted + (
-            f'{prefix}.name="Controlled Responses test"', f"{prefix}.base_url={_json(url)}",
-            f'{prefix}.wire_api="responses"', f"{prefix}.requires_openai_auth=false",
-            f"{prefix}.supports_websockets=false", f"{prefix}.request_max_retries=0", f"{prefix}.stream_max_retries=0",
-            'model_provider="local_meter"', f"model={_json(meter.model)}", 'features.shell_tool=false', 'mcp_servers={}',
-        )
-        env = {"CODEX_HOME": str(home), "OPENAI_API_KEY": "", "NUMERAI_META_OPENAI_API_KEY": ""}
-        with Codex(CodexConfig(cwd=str(root), config_overrides=options, env=env)) as codex:
-            thread = codex.thread_start(cwd=str(root), model=meter.model, model_provider="local_meter",
+        options = provider_overrides(RESTRICTED_CONFIG + ("features.shell_tool=false",), meter.model, url)
+        with Codex(CodexConfig(cwd=str(root), config_overrides=options, env=provider_environment(home))) as codex:
+            thread = codex.thread_start(cwd=str(root), model=meter.model, model_provider=LOCAL_PROVIDER,
                                         config={"model_reasoning_effort": "low"}, sandbox=Sandbox.read_only,
                                         approval_mode=ApprovalMode.deny_all)
             verify_mcp_scope(codex, thread)
             observed = thread.read().thread
-            if observed.model != meter.model or observed.model_provider != "local_meter":
+            if observed.model != meter.model or observed.model_provider != LOCAL_PROVIDER:
                 raise ValueError("Codex did not use the registered local provider")
             result = run_turn(thread, 'Return {"result":0} for this synthetic transport check.', timeout_seconds=90)
     if result.status.value != "completed" or json.loads(result.final_response) != {"result": 0} or result.usage is None:

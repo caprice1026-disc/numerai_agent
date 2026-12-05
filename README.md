@@ -69,7 +69,7 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 
 固定候補を使い、受付中の公開ラウンドの予測をローカルに保存し、候補・入力・予測を記録と照合できるようにした。ラウンド確定後の単日採点は、対象日と全銘柄の検証ラベルがそろう場合に実行する。手順は [予測の保存](.agent/prospective-live.md) と [確定後の採点](.agent/prospective-corr.md) を参照。
 
-段階8では、合成課題と既露出の実研究記録で２つの研究手順を予備比較した。さらに選択・確認課題を台帳に事前登録し、新しい合成選択課題を両手順の別々のCodex sessionで実行した。ランナーは指示・モデル設定・観測使用量を照合し、ローカルの期限でSDKプロセスを停止する。専用の生成接続先では、生成前のtoken予約と予算超過時の拒否を、実SDKと模擬生成先で試験した。認証付きの使用量照合と独立したsuiteの検証が残っており、確認課題は未予約。[選択課題の実行](.agent/meta-suite-selection-run.md)・[ローカルの時間上限](.agent/meta-local-deadline.md)・[生成前のトークン予約](.agent/meta-response-meter.md)
+段階8では、合成課題と既露出の実研究記録で２つの研究手順を予備比較した。さらに選択・確認課題を台帳に事前登録し、新しい合成選択課題を両手順の別々のCodex sessionで実行した。専用の生成接続先を使う選択ランナーでは、対照と候補の予算を分け、個々の生成要求とSDKログを照合する。予算超過時の停止までを実SDKと模擬生成先で検証した。認証付きの使用量照合と独立したsuiteの検証が残っており、確認課題は未予約。[選択課題の実行](.agent/meta-suite-selection-run.md)・[時間上限](.agent/meta-local-deadline.md)・[生成予算を接続した選択ランナー](.agent/meta-metered-selection.md)
 
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。
 

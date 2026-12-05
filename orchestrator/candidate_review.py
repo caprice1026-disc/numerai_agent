@@ -87,13 +87,15 @@ def _request_sha(prompt):
     return _digest(_json({"prompt": prompt, "schema": SCHEMA}).encode("utf-8"))
 
 
-def _log_path(thread_id):
+def _log_path(thread_id, *, session_root=None):
     try:
         if str(uuid.UUID(thread_id)) != thread_id:
             raise ValueError
     except (ValueError, TypeError, AttributeError) as exc:
         raise ValueError("invalid review thread ID") from exc
-    root = (Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "sessions").resolve(strict=True)
+    if session_root is None:
+        session_root = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "sessions"
+    root = Path(session_root).resolve(strict=True)
     matches = list(root.rglob("*-" + thread_id + ".jsonl"))
     if len(matches) != 1:
         raise ValueError("review session log is missing or ambiguous")
@@ -103,7 +105,7 @@ def _log_path(thread_id):
     return path
 
 
-def _verify_log(path, thread_id, prompt, response, usage, *, sdk_usage=None):
+def _verify_log(path, thread_id, prompt, response, usage, *, sdk_usage=None, turn_id=None):
     before = path.stat()
     raw = path.read_bytes()
     events = [json.loads(line) for line in raw.splitlines()]
@@ -116,6 +118,8 @@ def _verify_log(path, thread_id, prompt, response, usage, *, sdk_usage=None):
                  and event.get("payload", {}).get("type") == "task_complete"]
     if prompts.count(prompt) != 1 or len(completed) != 1 or json.loads(completed[0]["last_agent_message"]) != response:
         raise ValueError("review request or response does not match the session log")
+    if turn_id is not None and completed[0].get("turn_id") != turn_id:
+        raise ValueError("SDK turn ID differs from the session log")
     threads = usage.get("threads")
     if (usage.get("version") != "codex-0.174.0-rollout-observed-v1"
             or usage.get("interpretation") != "observed lower bound; not a final bill or a hard limit"
