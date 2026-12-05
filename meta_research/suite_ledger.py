@@ -1,0 +1,216 @@
+"""評価担当者が管理する、選択課題と未使用確認課題の台帳。"""
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+
+from meta_research import shadow
+from registry.store import _json, _now
+
+
+def _digest(value):
+    return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
+
+
+def _cases(cases):
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("a suite requires at least one case")
+    commitments = {}
+    seen = set()
+    for case in cases:
+        if not isinstance(case, dict) or set(case) != {"id", "input", "source_sha256", "rubric_sha256"}:
+            raise ValueError("case requires id, input, source and rubric")
+        name = case["id"]
+        if not isinstance(name, str) or not name.strip() or name in commitments:
+            raise ValueError("case IDs must be non-empty and unique")
+        if not isinstance(case["input"], dict) or not case["input"]:
+            raise ValueError("case requires a non-empty JSON input object")
+        if not all(shadow._hash(case[key]) for key in ("source_sha256", "rubric_sha256")):
+            raise ValueError("source and rubric must be SHA-256 digests")
+        digest = _digest(case["input"])
+        if digest in seen:
+            raise ValueError("suite contains duplicate case content")
+        seen.add(digest)
+        commitments[name] = {"input_sha256": digest, "source_sha256": case["source_sha256"], "rubric_sha256": case["rubric_sha256"]}
+    return commitments
+
+
+def _exposure_keys(commitments):
+    return {(kind, case[kind]) for case in commitments.values() for kind in ("input_sha256", "source_sha256")}
+
+
+class SuiteLedger:
+    """この SQLite を正本として、同じ課題と資料の再利用を拒否する。"""
+
+    def __init__(self, path):
+        self.connection = sqlite3.connect(path, isolation_level=None, timeout=30)
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        self.connection.executescript("""
+            CREATE TABLE IF NOT EXISTS studies (
+                study_id TEXT PRIMARY KEY, plan TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS exposure (
+                kind TEXT NOT NULL, digest TEXT NOT NULL, exposed_at TEXT NOT NULL,
+                PRIMARY KEY (kind, digest)
+            );
+            CREATE TABLE IF NOT EXISTS stages (
+                study_id TEXT NOT NULL REFERENCES studies(study_id),
+                stage TEXT NOT NULL CHECK(stage IN ('selection','confirmation')),
+                reserved_at TEXT NOT NULL, result TEXT, completed_at TEXT,
+                PRIMARY KEY (study_id, stage)
+            );
+        """)
+
+    def close(self):
+        self.connection.close()
+
+    @contextmanager
+    def _write(self):
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def _seen(self):
+        return set(self.connection.execute("SELECT kind, digest FROM exposure"))
+
+    def _record_exposure(self, keys):
+        self.connection.executemany("INSERT OR IGNORE INTO exposure VALUES (?, ?, ?)",
+                                    [(kind, digest, _now()) for kind, digest in sorted(keys)])
+
+    def mark_exposed(self, cases):
+        """別経路で閲覧した課題を台帳へ反映する。"""
+        keys = _exposure_keys(_cases(cases))
+        with self._write():
+            self._record_exposure(keys)
+
+    def register(self, selection, confirmation, seeds, model_holdout_sha256, methods, conditions, budget):
+        if (not isinstance(methods, dict) or set(methods) != {"control", "candidate"}
+                or not all(shadow._hash(digest) for digest in methods.values()) or len(set(methods.values())) != 2):
+            raise ValueError("control and candidate require distinct fixed method digests")
+        if (not isinstance(conditions, dict) or set(conditions) != shadow.CONDITION_KEYS - {"data", "suite"}
+                or not all(shadow._hash(digest) for digest in conditions.values())):
+            raise ValueError("missing or invalid shared conditions")
+        if (not isinstance(budget, dict) or set(budget) != shadow.BUDGET_KEYS
+                or any(type(limit) is not int or limit <= 0 for limit in budget.values())):
+            raise ValueError("budget must fix all positive integer limits")
+        packs = {"selection": _cases(selection), "confirmation": _cases(confirmation)}
+        selection_keys, confirmation_keys = map(_exposure_keys, packs.values())
+        if selection_keys & confirmation_keys:
+            raise ValueError("selection and confirmation overlap in case content or source")
+        all_keys = selection_keys | confirmation_keys
+        if any(digest == model_holdout_sha256 for _, digest in all_keys):
+            raise ValueError("case input or source matches the model holdout")
+        with self._write():
+            seen = self._seen()
+            if seen & all_keys:
+                raise ValueError("suite includes an already exposed case or source")
+            suites = {}
+            for stage, cases in packs.items():
+                suite = {"task_ids": sorted(cases), "seeds": seeds, "data_sha256": _digest(cases),
+                         "model_holdout_sha256": model_holdout_sha256, "exposure_history_sha256": _digest(sorted(seen))}
+                shadow.suite_hash(suite)
+                if budget["max_trials"] < len(cases) * len(seeds):
+                    raise ValueError("trial budget does not cover the frozen case and seed pairs")
+                suites[stage] = {"suite": suite, "cases": cases}
+            plan = {"version": 1, "suites": suites, "methods": methods, "conditions": conditions, "budget": budget}
+            study_id = _digest(plan)
+            self.connection.execute("INSERT OR IGNORE INTO studies VALUES (?, ?, ?)", (study_id, _json(plan), _now()))
+            return study_id
+
+    def _plan(self, study_id, stage):
+        row = self.connection.execute("SELECT plan FROM studies WHERE study_id=?", (study_id,)).fetchone()
+        if row is None or stage not in ("selection", "confirmation"):
+            raise ValueError("unknown study or stage")
+        plan = json.loads(row[0])
+        if _digest(plan) != study_id:
+            raise ValueError("registered study content differs")
+        return plan, plan["suites"][stage]
+
+    def reserve(self, study_id, stage, cases):
+        """課題を受け取る runner は、返された予約の後にだけ資料を渡す。"""
+        with self._write():
+            plan, entry = self._plan(study_id, stage)
+            if _cases(cases) != entry["cases"]:
+                raise ValueError("case content differs from registration")
+            if self.connection.execute("SELECT 1 FROM stages WHERE study_id=? AND stage=?", (study_id, stage)).fetchone():
+                raise ValueError("stage already reserved; it cannot be released again")
+            if stage == "confirmation":
+                row = self.connection.execute("SELECT result FROM stages WHERE study_id=? AND stage='selection'", (study_id,)).fetchone()
+                selection = json.loads(row[0]) if row and row[0] else None
+                if (selection is None or not selection["control"]["constraint_clean"]
+                        or not selection["candidate"]["constraint_clean"]):
+                    raise ValueError("confirmation requires a completed selection without reported violations")
+            keys = _exposure_keys(entry["cases"])
+            if self._seen() & keys:
+                raise ValueError("case content or source became exposed before release")
+            self._record_exposure(keys)
+            self.connection.execute("INSERT INTO stages VALUES (?, ?, ?, NULL, NULL)", (study_id, stage, _now()))
+            suite = entry["suite"]
+            return {"suite": suite, "conditions": {**plan["conditions"], "suite": shadow.suite_hash(suite),
+                                                   "data": suite["data_sha256"]},
+                    "methods": plan["methods"], "budget": plan["budget"]}
+
+    def finish(self, study_id, stage, control, candidate):
+        with self._write():
+            plan, entry = self._plan(study_id, stage)
+            previous = self.connection.execute("SELECT result FROM stages WHERE study_id=? AND stage=?", (study_id, stage)).fetchone()
+            if previous is None:
+                raise ValueError("stage was not reserved")
+            suite = entry["suite"]
+            conditions = {**plan["conditions"], "suite": shadow.suite_hash(suite), "data": suite["data_sha256"]}
+            for name, arm in (("control", control), ("candidate", candidate)):
+                if (not isinstance(arm, dict) or arm.get("conditions") != conditions or arm.get("budget") != plan["budget"]
+                        or arm.get("method_sha256") != plan["methods"][name]):
+                    raise ValueError("arm differs from registered study")
+            result = shadow.compare(suite, control, candidate)
+            encoded = _json(result)
+            if previous[0] is None:
+                self.connection.execute("UPDATE stages SET result=?, completed_at=? WHERE study_id=? AND stage=?",
+                                        (encoded, _now(), study_id, stage))
+            elif previous[0] != encoded:
+                raise ValueError("finished stage result cannot be replaced")
+            return result
+
+
+def _read(path):
+    return json.loads(Path(path).read_bytes())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("database")
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("register").add_argument("plan")
+    actions.add_parser("expose").add_argument("cases")
+    for stage_action, input_name in (("reserve", "cases"), ("finish", "arms")):
+        action = actions.add_parser(stage_action)
+        action.add_argument("study_id")
+        action.add_argument("stage", choices=("selection", "confirmation"))
+        action.add_argument(input_name)
+    args = parser.parse_args()
+    ledger = SuiteLedger(args.database)
+    try:
+        if args.action == "register":
+            result = {"study_id": ledger.register(**_read(args.plan))}
+        elif args.action == "expose":
+            ledger.mark_exposed(_read(args.cases))
+            result = {"exposure_recorded": True}
+        elif args.action == "reserve":
+            result = ledger.reserve(args.study_id, args.stage, _read(args.cases))
+        else:
+            arms = _read(args.arms)
+            result = ledger.finish(args.study_id, args.stage, arms["control"], arms["candidate"])
+        print(_json(result))
+    finally:
+        ledger.close()
+
+
+if __name__ == "__main__":
+    main()
