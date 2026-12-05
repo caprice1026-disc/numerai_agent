@@ -8,7 +8,7 @@
 |---|---|---|---|---|
 | Q01 | SDK/runtime採用版 | 公式Python SDKとthread APIを確認。ローカルalpha CLIの静的schemaを調査 | stableの組合せを固定し、toy課題で互換性・schemaを確認 | Phase 1 |
 | Q02 | 子threadのusage集計 | 観測手段はあるが、親streamだけで全量取れる保証を確認していない | 親子ID付きでusageと費用計測の対応を確認。不明を0扱いしない | Phase 1、予算制御 |
-| Q03 | Codex認証・利用枠 | このプロジェクトからのSDK疎通は未実施 | 利用する認証方式・実行基盤で通常の接続を確認。秘密はGit外 | Phase 1 |
+| Q03 | Codex認証・利用枠 | ローカルのSDK疎通と独立セッションを試験済み | 運用時の利用枠と実行環境を確定。秘密はGit外 | Phase 1 |
 | Q04 | Reviewerの独立性 | 新規threadだけでは共通memory・Skills・設定が残り得る | 専用設定・資料snapshot・閲覧範囲を確認 | Phase 1/6 |
 | Q05 | runtimeイベント名 | 公式文書と調査環境schemaに名称差がある | 採用版の実イベントをfixture化し、未知のeventでも監査を失わない | Phase 1 |
 | Q06 | 研究環境のネットワーク境界 | 公開targetの再取得は封印を破る | retrieval broker / 事前資料とデータ取得の認可を分離する | Phase 2の研究用データ提供前に開始、Phase 5開始前に確認、Phase 6で本格受入 |
@@ -17,8 +17,8 @@
 
 | ID | 論点 | 現時点の理解 | 確認方法・完了条件 | 必要な段階 |
 |---|---|---|---|---|
-| Q07 | 実際のdataset snapshot | v6.0を調査。配布schemaは更新され得る | 一覧・ファイルhash・date/ticker/target/feature schemaを固定 | Phase 2 |
-| Q08 | targetの利用可能時刻 | Jupiter 60D2L、未成熟null、lagと公開遅延がある | `label_start/end/available_at` の意味と営業日規則を確定。不明なら保守的に除外 | Phase 2 |
+| Q07 | 実際のdataset snapshot | v6.0の固定学習部分とラウンド1413のliveデータを実測 | 長期のsnapshot取得と配布schema差への対応を確認 | Phase 2 |
+| Q08 | targetの利用可能時刻 | ラウンド1413の受付中に全target列がnullであることと、公開APIの解決予定を確認 | `label_start/end/available_at` の意味と実際の成熟ラベル取得時刻を確定。不明なら保守的に除外 | Phase 2 |
 | Q09 | Train/Validation/Holdoutの実期間 | 4段階の役割は採用。日付境界は未決定 | coverage、成熟度、既閲覧履歴、label重複を確認して固定 | Phase 2/6 |
 | Q10 | 市場レジーム | 事前の連続期間別評価から始める案 | 境界・外部データ・as-of規則を結果を見る前に確定 | Phase 2 |
 | Q11 | baselineの学習条件 | 自前の同fold LightGBMを主比較とする案 | features、seed、学習回数、early stopping、再現許容差を固定 | Phase 3 |
@@ -31,7 +31,7 @@
 
 | ID | 論点 | 現時点の理解 | 確認方法・完了条件 | 必要な段階 |
 |---|---|---|---|---|
-| Q16 | CPU/RAM/時間/費用 | 実行環境と小さなbaselineの計測がまだない | 有限の計測枠で資源を測り、campaign上限へ反映 | Phase 0/3 |
+| Q16 | CPU/RAM/時間/費用 | 小さな実データbaselineのCPU・メモリ・時間は測定済み。SDK使用量と費用の完全性は未確認 | 本運用の計測とcampaign上限を確定 | Phase 0/3 |
 | Q17 | Registryの物理構成 | SQLite単一writer + artifact storeを初期案とする | 実験量、並列数、永続化・復旧要件を確認 | Phase 4 |
 | Q18 | 実験artifactの保存期間 | 全trialの証拠と系譜を残す方針 | 容量・バックアップ・hash参照を決める。棄却を理由に証拠を消さない | Phase 4 |
 | Q19 | v6 Diagnosticsのfield | 文書・SDKに新旧差がある | MCP tools/list、GraphQL schema、実応答を照合 | Phase 7 |
