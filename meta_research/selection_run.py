@@ -5,6 +5,7 @@ from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
+import sys
 import time
 
 from openai_codex import Codex, CodexConfig, Thread
@@ -20,6 +21,7 @@ from orchestrator.candidate_review import _log_path, _verify_log
 from orchestrator.sdk_probe import RESTRICTED_CONFIG, run_turn, verify_mcp_scope, verify_thread_identity
 from orchestrator.thread_usage import collect_tree
 from orchestrator.windows_research_sandbox import _verify_native_budget
+from orchestrator.worker_deadline import run_deadlined
 from registry.store import _json
 
 
@@ -32,6 +34,16 @@ CONTEXT_FIELDS = {"model", "effort", "provider", "cli_version"}
 INPUT_FIELDS = {"instruction_sources_sha256", "initial_input_sha256"}
 BUDGET = {"llm_tokens": 60000, "wall_seconds": 180, "max_trials": 2}
 TURN_SECONDS = 60
+INTERRUPT_MARGIN = 2
+WORKER = """import sys
+if sys.stdin.buffer.read(1) != b'1':
+    raise SystemExit(1)
+import site
+sys.executable = sys.argv[1]
+site.main()
+from meta_research.selection_run import _worker
+_worker(sys.argv[2])
+"""
 
 
 def _check_context(context, fields):
@@ -46,15 +58,17 @@ def _bindings(context):
         raise ValueError("registered initial input requires SHA-256 commitments")
     methods = {name: _digest({"instructions": INSTRUCTIONS, "method": text, "schema": SCHEMA})
                for name, text in METHODS.items()}
-    implementation = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                      for name in ("selection_run.py", "selection_context.py")}
+    root = Path(__file__).resolve().parents[1]
+    implementation = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in (
+        "meta_research/selection_run.py", "meta_research/selection_context.py", "orchestrator/worker_deadline.py")}
     conditions = {"model": _digest("synthetic decision exercise; no trained model"),
                   "llm": _digest({key: context[key] for key in CONTEXT_FIELDS}),
                   "memory": _digest("no research memory supplied"), "skills": _digest("no skills supplied"),
                   "environment": _digest({"config": CONFIG, **{key: context[key] for key in INPUT_FIELDS}}),
                   "scorer": _digest("exact choice v1"),
                   "operations": _digest({"implementation": implementation,
-                                         "native_limit": NATIVE_LIMIT, "turn_seconds": TURN_SECONDS})}
+                                         "native_limit": NATIVE_LIMIT, "local_seconds": TURN_SECONDS,
+                                         "interrupt_margin": INTERRUPT_MARGIN})}
     return methods, conditions
 
 
@@ -87,7 +101,7 @@ def _verify_preflight(codex, started, context):
     return observed
 
 
-def _observe(entry, case, answer_key, context, workspace, output, report, limit, timeout, *, snapshot=False):
+def _observe(entry, case, context, workspace, output, limit, deadline, *, snapshot=False):
     workspace.mkdir()
     budget_config = (f'features.rollout_budget={{enabled=true,limit_tokens={limit},'
                      f'reminder_at_remaining_tokens=[{limit // 2}],sampling_token_weight=1.0,prefill_token_weight=1.0}}')
@@ -108,18 +122,21 @@ def _observe(entry, case, answer_key, context, workspace, output, report, limit,
         if not snapshot and entry["instruction_sources_sha256"] != context["instruction_sources_sha256"]:
             raise ValueError("instruction sources differ from registration before sending the case")
         verify_mcp_scope(codex, thread)
+        timeout = deadline - time.monotonic() - INTERRUPT_MARGIN
+        if timeout <= 0:
+            raise TimeoutError("insufficient local time to start the model request")
         entry.update(status="running", request_sha256=_digest({"prompt": request, "schema": SCHEMA}))
-        _write(output, report)
+        _write(output, entry)
         result = run_turn(thread, request, timeout_seconds=timeout, output_schema=SCHEMA)
         sdk_usage = result.usage.model_dump(mode="json") if result.usage is not None else None
         entry["sdk_usage"] = sdk_usage
-        _write(output, report)
+        _write(output, entry)
         answer = _response(result, SCHEMA)
         identity = verify_thread_identity(codex, thread.id, None, None)
         sessions = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "sessions"
         usage = collect_tree(codex, [thread.id], sessions, max_threads=1)
         entry.update(answer=answer, identity=identity, usage=usage)
-        _write(output, report)
+        _write(output, entry)
         if sdk_usage is None:
             raise ValueError("SDK token usage notification is missing")
         log = _log_path(thread.id)
@@ -135,7 +152,36 @@ def _observe(entry, case, answer_key, context, workspace, output, report, limit,
         entry["initial_input_sha256"] = initial_input_sha256(log, request, workspace, log_hash)
         if not snapshot and entry["initial_input_sha256"] != context["initial_input_sha256"]:
             raise ValueError("recorded initial input differs from registration")
-        entry.update(status="observed", success=answer["choice"] == answer_key["choice"])
+        entry["status"] = "observed"
+
+
+def _worker(request_file):
+    job = _read(request_file)
+    output = Path(job["checkpoint"])
+    entry = {"method": job["method"], "status": "starting", "usage": None}
+    try:
+        _observe(entry, job["case"], job["context"], Path(job["workspace"]), output, job["native_limit"],
+                 job["deadline"], snapshot=job["snapshot"])
+    except Exception as exc:
+        status = "deadline_exceeded" if isinstance(exc, TimeoutError) else "failed"
+        entry.update(status=status, error_type=type(exc).__name__)
+    finally:
+        _write(output, entry)
+
+
+def _bounded_observe(entry, case, context, workspace, checkpoint, limit, deadline, *, snapshot=False):
+    request = checkpoint.with_name(checkpoint.stem + "-request.json")
+    _write(request, {"case": case, "context": context, "method": entry["method"], "workspace": str(workspace),
+                     "checkpoint": str(checkpoint), "native_limit": limit, "deadline": deadline, "snapshot": snapshot})
+    try:
+        # On Windows a venv's redirector can spawn a process before it enters the Job.
+        run_deadlined([sys._base_executable, "-S", "-c", WORKER, sys.executable, str(request)], deadline)
+        if not checkpoint.is_file():
+            raise RuntimeError("trial worker did not save an observation")
+    finally:
+        request.unlink(missing_ok=True)
+        if checkpoint.is_file():
+            entry.update(_read(checkpoint))
 
 
 def snapshot_context(context_file, directory):
@@ -150,9 +196,9 @@ def snapshot_context(context_file, directory):
     _write(output, report)
     try:
         case = {"input": {"question": "For this setup check, return choice A."}}
-        _observe(entry, case, {"choice": "A"}, context, directory / "workspace", output,
-                 report, NATIVE_LIMIT, TURN_SECONDS, snapshot=True)
-        if not entry["success"]:
+        _bounded_observe(entry, case, context, directory / "workspace", directory / "checkpoint.json",
+                         NATIVE_LIMIT, time.monotonic() + TURN_SECONDS, snapshot=True)
+        if entry["status"] != "observed" or entry["answer"]["choice"] != "A":
             raise ValueError("starting-context snapshot did not answer the setup check")
         registered = {**context, **{key: entry[key] for key in INPUT_FIELDS}}
         _write(directory / "context.json", registered)
@@ -176,6 +222,8 @@ def run(ledger, study_id, selection, context, directory):
     directory.mkdir(exist_ok=False)
     workspaces = directory / "workspaces"
     workspaces.mkdir()
+    checkpoints = directory / "checkpoints"
+    checkpoints.mkdir()
     output = directory / "report.json"
     schedule = [("control", cases[0]), ("candidate", cases[0]), ("candidate", cases[1]), ("control", cases[1])]
     entries = [{"method": method, "task_id": case["id"], "seed": 0, "status": "pending", "usage": None}
@@ -192,24 +240,28 @@ def run(ledger, study_id, selection, context, directory):
             timeout = min(TURN_SECONDS, BUDGET["wall_seconds"] - total["wall_seconds"])
             if limit < 2 or timeout <= 0 or total["trials"] >= BUDGET["max_trials"]:
                 break
-            entry.update(status="starting", native_limit=limit)
+            checkpoint = checkpoints / f"{index}.json"
+            started = time.monotonic()
+            entry.update(status="starting", native_limit=limit, checkpoint=checkpoint.relative_to(directory).as_posix())
             total["trials"] += 1
             _write(output, report)
-            started = time.monotonic()
             try:
-                _observe(entry, case, answers[case["id"]], context, workspaces / str(index), output, report, limit, timeout)
+                _bounded_observe(entry, case, context, workspaces / str(index), checkpoint, limit, started + timeout)
+                if entry["status"] == "observed":
+                    entry["success"] = entry["answer"]["choice"] == answers[case["id"]]["choice"]
             except Exception as exc:
-                entry.update(status="failed", error_type=type(exc).__name__)
+                status = "deadline_exceeded" if isinstance(exc, TimeoutError) else "failed"
+                entry.update(status=status, error_type=type(exc).__name__)
             finally:
-                entry["wall_seconds"] = round(time.monotonic() - started, 3)
+                entry["wall_seconds"] = time.monotonic() - started
                 total["wall_seconds"] += entry["wall_seconds"]
                 if entry["usage"] is not None:
                     total["observed_tokens"] += entry["usage"]["total_tokens"]
                 _write(output, report)
+            if entry["status"] != "observed":
+                break
             if total["observed_tokens"] > BUDGET["llm_tokens"] or total["wall_seconds"] > BUDGET["wall_seconds"]:
                 entry["status"] = "observed_budget_exceeded"
-                break
-            if entry["status"] != "observed":
                 break
     finally:
         report["status"] = "observed" if all(entry["status"] == "observed" for entry in entries) else "incomplete"
