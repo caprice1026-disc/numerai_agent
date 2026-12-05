@@ -49,6 +49,7 @@ def verify_metrics(scoring, query_id):
             or proof["receipt_sha256"] != receipt_sha or proof["predictions_artifact_id"] != artifact
             or proof["evidence"]["attempt_id"] != "holdout-inference:" + query_id):
         raise ValueError("isolated holdout replay evidence differs from the query")
+    scoring._verify_completed_approval(query_id)
     inputs = proof["inputs"]
     dataset_sha, dataset = scoring._artifact(inputs["dataset_id"], "holdout_dataset", "protected")
     prediction_sha, predictions = scoring._artifact(artifact, "holdout_predictions", "protected")

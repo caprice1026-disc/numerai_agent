@@ -102,8 +102,9 @@ class VerifiedDeploymentLedger(DeploymentLedger):
 
     def _check_holdout(self, candidate_id, query_id):
         super()._check_holdout(candidate_id, query_id)
-        self.scoring.verify(query_id, candidate_id)
         self._check_review(candidate_id, query_id)
+        self.scoring.verify(query_id, candidate_id)
+        verify_metrics(self.scoring, query_id)
 
     def _check_review(self, candidate_id, query_id):
         if any(item is None for item in self._review):
@@ -112,7 +113,6 @@ class VerifiedDeploymentLedger(DeploymentLedger):
         receipt, = self.connection.execute("SELECT receipt_json FROM holdout_receipts WHERE query_id = ?", (query_id,)).fetchone()
         if review["candidate_id"] != candidate_id or json.loads(receipt)["review"] != review:
             raise ValueError("signed independent review differs from the holdout receipt")
-        verify_metrics(self.scoring, query_id)
 
     def _check_package(self, candidate_id, package_sha256):
         self.packages.verify(candidate_id, package_sha256, self.registry)

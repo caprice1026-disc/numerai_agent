@@ -29,6 +29,10 @@ class SyntheticVerifiedDeploymentLedger(VerifiedDeploymentLedger):
         super().__init__(registry)
         self.scoring = HoldoutScoring(registry)
 
+    def _check_holdout(self, candidate_id, query_id):
+        with patch("deployment.provenance.verify_metrics", autospec=True):
+            super()._check_holdout(candidate_id, query_id)
+
     def _check_review(self, candidate_id, query_id):
         pass
 
@@ -117,7 +121,7 @@ class CandidateProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "provenance is unverified"):
             DeploymentLedger(self.registry).prepare("legacy", "model", 1413, self.candidate, query,
                                                     result["package_sha256"], {"runtime": "test"})
-        with self.assertRaisesRegex(ValueError, "holdout isolation is not fixed"):
+        with self.assertRaisesRegex(ValueError, "independent review evidence is not verified"):
             VerifiedDeploymentLedger(self.registry).prepare("unreviewed", "model", 1413, self.candidate, query,
                                                             result["package_sha256"], {"runtime": "test"})
         ledger = SyntheticVerifiedDeploymentLedger(self.registry)

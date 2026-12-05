@@ -21,8 +21,7 @@ def _definition_sha256(value):
     return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
 
 
-def review_payload(connection, query_id, evidence):
-    """登録済みの照会から、独立評価者が署名する承認資料を構成する。"""
+def _review_material(connection, query_id, evidence):
     _identifier(query_id, "query_id")
     if (not isinstance(evidence, dict) or set(evidence) != EVIDENCE_FIELDS
             or not all(_hash(value) for value in evidence.values())):
@@ -56,21 +55,33 @@ def review_payload(connection, query_id, evidence):
     if (not isinstance(scoring, dict) or not isinstance(isolation, dict) or not _hash(scoring.get("baseline_sha256"))
             or scoring.get("dataset_sha256") != cohort.get("dataset_sha256")):
         raise ValueError("independent review requires valid frozen holdout inputs")
+    registered_key = isolation.get("review_public_key")
+    if registered_key is None:
+        raise ValueError("independent review requires a registered reviewer public key")
+    ssh_signatures.validate_ed25519_public_key(registered_key)
     statement = {"version": 1, "approved": True, "candidate_id": candidate_id, "query_id": query_id,
                  "cohort_id": cohort_id, "cohort_sha256": _definition_sha256(cohort),
                  "policy_sha256": cohort["policy_sha256"], "scoring_sha256": _definition_sha256(scoring),
                  "isolation_sha256": _definition_sha256(isolation), "evidence": evidence}
-    return (_json(statement) + "\n").encode("utf-8")
+    return (_json(statement) + "\n").encode("utf-8"), registered_key, candidate_id
+
+
+def review_payload(connection, query_id, evidence):
+    """登録済みの照会から、独立評価者が署名する承認資料を構成する。"""
+    message, _, _ = _review_material(connection, query_id, evidence)
+    return message
 
 
 def verify_review(connection, query_id, evidence, public_key, signature):
     """採点receiptが参照する、署名済みレビューの情報を返す。"""
-    message = review_payload(connection, query_id, evidence)
+    message, registered_key, candidate_id = _review_material(connection, query_id, evidence)
+    if public_key is not None and (not isinstance(public_key, str) or public_key != registered_key):
+        raise ValueError("reviewer public key differs from the registered reviewer public key")
     if not isinstance(signature, str):
         raise ValueError("invalid reviewer signature encoding")
     signature = signature.replace("\r\n", "\n").strip()
-    ssh_signatures.verify(public_key, message, signature, namespace=NAMESPACE, principal=PRINCIPAL)
-    return {"candidate_id": json.loads(message)["candidate_id"], "approved": True,
+    ssh_signatures.verify(registered_key, message, signature, namespace=NAMESPACE, principal=PRINCIPAL)
+    return {"candidate_id": candidate_id, "approved": True,
             "receipt_sha256": hashlib.sha256(message).hexdigest()}
 
 

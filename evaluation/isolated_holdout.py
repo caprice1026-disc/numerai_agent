@@ -11,8 +11,10 @@ import pandas as pd
 from evaluation import holdout_scoring, scorer
 from evaluation.candidate import inference_spec
 from evaluation.holdout import HoldoutLedger, _hash, exposure_history_verified, policy_hash
+from evaluation.holdout_review import verify_review
 from evaluation.holdout_scoring import HoldoutScoring, _digest
 from orchestrator import holdout_inference
+from registry.ssh_signatures import validate_ed25519_public_key
 from registry.store import _json, _now
 
 
@@ -23,7 +25,8 @@ def _code_hashes():
     return {name: _digest((ROOT / name).read_bytes()) for name in (
         "orchestrator/holdout_inference.py", "orchestrator/holdout_inference_worker.py",
         "orchestrator/container_runner.py", "deployment/predict.py", "evaluation/candidate.py",
-        "evaluation/holdout.py", "evaluation/isolated_holdout.py", "registry/store.py")}
+        "evaluation/holdout.py", "evaluation/holdout_review.py", "evaluation/isolated_holdout.py",
+        "registry/ssh_signatures.py", "registry/store.py")}
 
 
 class IsolatedHoldoutScoring(HoldoutScoring):
@@ -40,11 +43,16 @@ class IsolatedHoldoutScoring(HoldoutScoring):
         self.connection.execute("""CREATE TABLE IF NOT EXISTS holdout_inference_starts (
             query_id TEXT PRIMARY KEY REFERENCES holdout_queries(query_id), created_at TEXT NOT NULL
         )""")
+        self.connection.execute("""CREATE TABLE IF NOT EXISTS holdout_score_approvals (
+            query_id TEXT PRIMARY KEY REFERENCES holdout_queries(query_id),
+            approval TEXT NOT NULL, sha256 TEXT NOT NULL, created_at TEXT NOT NULL
+        )""")
 
-    def configure_isolation(self, cohort_id, image_id):
+    def configure_isolation(self, cohort_id, image_id, *, review_public_key):
         if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
             raise ValueError("image must be an immutable local image ID")
-        definition = _json({"image_id": image_id, "code": _code_hashes()})
+        validate_ed25519_public_key(review_public_key)
+        definition = _json({"image_id": image_id, "code": _code_hashes(), "review_public_key": review_public_key})
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             if self.connection.execute("SELECT 1 FROM holdout_scoring_inputs WHERE cohort_id = ?", (cohort_id,)).fetchone() is None:
@@ -74,11 +82,67 @@ class IsolatedHoldoutScoring(HoldoutScoring):
     def score_and_finish(self, query_id, policy, review):
         raise ValueError("use score_and_finish_isolated for this scoring service")
 
-    def score_and_finish_isolated(self, query_id, policy, review, directory):
-        row = self.connection.execute("SELECT cohort_id, candidate_id, state, decision FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()
+    def _record_approval(self, query_id, evidence, signature):
+        if not isinstance(signature, str):
+            raise ValueError("independent review signature is required before holdout scoring")
+        signature = signature.replace("\r\n", "\n").strip()
+        approval = _json({"evidence": evidence, "signature": signature})
+        digest = _digest(approval.encode("utf-8"))
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            review = verify_review(self.connection, query_id, json.loads(approval)["evidence"], None, signature)
+            stored = self.connection.execute(
+                "SELECT approval, sha256 FROM holdout_score_approvals WHERE query_id = ?", (query_id,)
+            ).fetchone()
+            if stored is None:
+                state = self.connection.execute("SELECT state FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()
+                started = self.connection.execute("SELECT 1 FROM holdout_inference_starts WHERE query_id = ?", (query_id,)).fetchone()
+                checkpoint = self.connection.execute("SELECT 1 FROM holdout_inference_checkpoints WHERE query_id = ?", (query_id,)).fetchone()
+                attempt = self.connection.execute(
+                    "SELECT 1 FROM attempts WHERE attempt_id = ?", ("holdout-inference:" + query_id,)
+                ).fetchone()
+                if state != ("running",) or started is not None or checkpoint is not None or attempt is not None:
+                    raise ValueError("holdout query has no review recorded before inference")
+                self.connection.execute("INSERT INTO holdout_score_approvals VALUES (?, ?, ?, ?)",
+                                        (query_id, approval, digest, _now()))
+            elif stored != (approval, digest):
+                raise ValueError("holdout query already has a different review approval")
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+        return review
+
+    def _verify_completed_approval(self, query_id):
+        row = self.connection.execute(
+            "SELECT a.approval, a.sha256, r.receipt_json, r.sha256, q.receipt_sha256 FROM holdout_queries q "
+            "JOIN holdout_score_approvals a ON a.query_id = q.query_id "
+            "JOIN holdout_receipts r ON r.query_id = q.query_id WHERE q.query_id = ? AND q.state = 'completed'",
+            (query_id,),
+        ).fetchone()
+        if (row is None or _digest(row[0].encode("utf-8")) != row[1]
+                or _digest(row[2].encode("utf-8")) != row[3] or row[3] != row[4]):
+            raise ValueError("stored holdout review approval or receipt is missing or inconsistent")
+        approval = json.loads(row[0])
+        if not isinstance(approval, dict) or set(approval) != {"evidence", "signature"}:
+            raise ValueError("stored holdout review approval is invalid")
+        review = verify_review(self.connection, query_id, approval["evidence"], None, approval["signature"])
+        if json.loads(row[2]).get("review") != review:
+            raise ValueError("stored holdout review approval differs from the receipt")
+
+    def score_and_finish_isolated(self, query_id, policy, review_evidence, directory, *, signature=None):
+        row = self.connection.execute(
+            "SELECT q.cohort_id, q.candidate_id, q.state, q.decision, c.definition FROM holdout_queries q "
+            "JOIN holdout_cohorts c ON c.cohort_id = q.cohort_id WHERE q.query_id = ?", (query_id,),
+        ).fetchone()
         if row is None or row[2] not in ("running", "completed"):
             raise ValueError("holdout query is not running or completed")
-        cohort_id, candidate_id, state, decision = row
+        cohort_id, candidate_id, state, decision, definition = row
+        cohort = json.loads(definition)
+        if policy_hash(policy) != cohort["policy_sha256"]:
+            raise ValueError("promotion policy does not match the frozen cohort")
+        config = self._isolation(cohort_id)
+        review = self._record_approval(query_id, review_evidence, signature)
         existing = self.connection.execute("SELECT 1 FROM holdout_scoring_proofs WHERE query_id = ?", (query_id,)).fetchone()
         if existing:
             if state != "completed" or decision not in ("pass", "fail"):
@@ -88,16 +152,9 @@ class IsolatedHoldoutScoring(HoldoutScoring):
             if receipt["policy"] != policy or receipt["review"] != review:
                 raise ValueError("completed query has a different policy or review")
             return decision
-        config = self._isolation(cohort_id)
         inputs, dataset_bytes, baseline = self._inputs(cohort_id)
-        cohort = json.loads(self.connection.execute("SELECT definition FROM holdout_cohorts WHERE cohort_id = ?", (cohort_id,)).fetchone()[0])
         if inputs["dataset_sha256"] != cohort["dataset_sha256"]:
             raise ValueError("holdout dataset does not match cohort")
-        if policy_hash(policy) != cohort["policy_sha256"]:
-            raise ValueError("promotion policy does not match the frozen cohort")
-        if (not isinstance(review, dict) or review.get("candidate_id") != candidate_id
-                or type(review.get("approved")) is not bool or not _hash(review.get("receipt_sha256"))):
-            raise ValueError("independent review receipt is incomplete")
         contents = self.candidates.read(candidate_id)
         features, runtime = inference_spec(contents, check_runtime=False)
         data = pd.read_parquet(BytesIO(dataset_bytes))
@@ -179,6 +236,7 @@ class IsolatedHoldoutScoring(HoldoutScoring):
         return result
 
     def verify(self, query_id, candidate_id):
+        self._verify_completed_approval(query_id)
         super().verify(query_id, candidate_id)
         proof = json.loads(self.connection.execute("SELECT proof FROM holdout_scoring_proofs WHERE query_id = ?", (query_id,)).fetchone()[0])
         query = self.connection.execute("SELECT state, decision FROM holdout_queries WHERE query_id = ?", (query_id,)).fetchone()

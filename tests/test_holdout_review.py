@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -21,12 +22,12 @@ class HoldoutReviewTests(unittest.TestCase):
         cls.addClassCleanup(temporary.cleanup)
         root = Path(temporary.name)
         cls.key = root / "reviewer"
-        other = root / "another-reviewer"
-        for key in (cls.key, other):
+        cls.other_private_key = root / "another-reviewer"
+        for key in (cls.key, cls.other_private_key):
             subprocess.run([OPENSSH, "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=10)
         cls.public_key = " ".join(cls.key.with_suffix(".pub").read_text(encoding="ascii").split()[:2])
-        cls.other_key = " ".join(other.with_suffix(".pub").read_text(encoding="ascii").split()[:2])
+        cls.other_key = " ".join(cls.other_private_key.with_suffix(".pub").read_text(encoding="ascii").split()[:2])
 
     def setUp(self):
         registry = Registry(":memory:")
@@ -44,16 +45,17 @@ class HoldoutReviewTests(unittest.TestCase):
                        "exposure_history_sha256": self.ledger.exposure_history_hash(), "max_queries": 1}
         self.scoring = {"dataset_sha256": self.cohort["dataset_sha256"], "baseline_sha256": "f" * 64,
                         "scorer_sha256": "1" * 64}
-        self.isolation = {"image_id": "sha256:" + "2" * 64, "code": {"worker.py": "3" * 64}}
+        self.isolation = {"image_id": "sha256:" + "2" * 64, "code": {"worker.py": "3" * 64},
+                          "review_public_key": self.public_key}
         self.evidence = {name: str(index) * 64 for index, name in enumerate(sorted(EVIDENCE_FIELDS), start=1)}
         self.ledger.register_cohort("cohort", self.cohort)
         self.connection.execute("INSERT INTO holdout_scoring_inputs VALUES ('cohort', ?)", (_json(self.scoring),))
         self.connection.execute("INSERT INTO holdout_isolation_config VALUES ('cohort', ?)", (_json(self.isolation),))
         self.query_id = self.ledger.reserve("cohort", self.candidate_id)
 
-    def _sign(self, *, namespace=NAMESPACE):
+    def _sign(self, *, namespace=NAMESPACE, key=None):
         message = review_payload(self.connection, self.query_id, self.evidence)
-        result = subprocess.run([OPENSSH, "-Y", "sign", "-f", str(self.key), "-n", namespace], input=message,
+        result = subprocess.run([OPENSSH, "-Y", "sign", "-f", str(key or self.key), "-n", namespace], input=message,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10)
         return result.stdout.decode("ascii")
 
@@ -62,15 +64,20 @@ class HoldoutReviewTests(unittest.TestCase):
         self.assertEqual(message["query_id"], self.query_id)
         self.assertEqual(message["candidate_id"], self.candidate_id)
         self.assertEqual(message["evidence"], self.evidence)
-        review = verify_review(self.connection, self.query_id, self.evidence, self.public_key, self._sign())
+        self.assertEqual(message["isolation_sha256"], hashlib.sha256(_json(self.isolation).encode("utf-8")).hexdigest())
+        signature = self._sign()
+        review = verify_review(self.connection, self.query_id, self.evidence, None, signature)
+        self.assertEqual(review, verify_review(self.connection, self.query_id, self.evidence, self.public_key, signature))
         self.assertEqual(review["candidate_id"], self.candidate_id)
         self.assertIs(review["approved"], True)
         self.assertRegex(review["receipt_sha256"], r"^[a-f0-9]{64}$")
+        self.assertFalse(self.connection.in_transaction)
 
     def test_rejects_wrong_key_namespace_query_and_evidence(self):
         signature = self._sign()
+        with self.assertRaisesRegex(ValueError, "differs from the registered reviewer public key"):
+            verify_review(self.connection, self.query_id, self.evidence, self.other_key, self._sign(key=self.other_private_key))
         for name, query_id, evidence, key, signed in (
-                ("reviewer", self.query_id, self.evidence, self.other_key, signature),
                 ("namespace", self.query_id, self.evidence, self.public_key, self._sign(namespace="different-purpose")),
                 ("evidence", self.query_id, dict(self.evidence, point_in_time_sha256="f" * 64), self.public_key, signature)):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "signature could not be verified"):
@@ -80,6 +87,22 @@ class HoldoutReviewTests(unittest.TestCase):
                                 (other_query_id, self.query_id))
         with self.assertRaisesRegex(ValueError, "signature could not be verified"):
             verify_review(self.connection, other_query_id, self.evidence, self.public_key, signature)
+
+    def test_requires_a_registered_review_authority_even_with_an_explicit_key(self):
+        signature = self._sign()
+        legacy = {key: value for key, value in self.isolation.items() if key != "review_public_key"}
+        self.connection.execute("UPDATE holdout_isolation_config SET definition = ? WHERE cohort_id = 'cohort'", (_json(legacy),))
+        with self.assertRaisesRegex(ValueError, "requires a registered reviewer public key"):
+            review_payload(self.connection, self.query_id, self.evidence)
+        with self.assertRaisesRegex(ValueError, "requires a registered reviewer public key"):
+            verify_review(self.connection, self.query_id, self.evidence, self.public_key, signature)
+
+    def test_signature_is_bound_to_the_registered_review_authority(self):
+        signature = self._sign(key=self.other_private_key)
+        updated = dict(self.isolation, review_public_key=self.other_key)
+        self.connection.execute("UPDATE holdout_isolation_config SET definition = ? WHERE cohort_id = 'cohort'", (_json(updated),))
+        with self.assertRaisesRegex(ValueError, "signature could not be verified"):
+            verify_review(self.connection, self.query_id, self.evidence, None, signature)
 
     def test_rejects_signature_after_frozen_definitions_change(self):
         signature = self._sign()
@@ -95,6 +118,7 @@ class HoldoutReviewTests(unittest.TestCase):
                 with self.subTest(table=table, definition=definition), self.assertRaisesRegex(
                         ValueError, "signature could not be verified"):
                     verify_review(self.connection, self.query_id, self.evidence, self.public_key, signature)
+                self.assertTrue(self.connection.in_transaction)
             finally:
                 self.connection.rollback()
 

@@ -38,6 +38,12 @@ def sign_statement(key, message, *, namespace=NAMESPACE):
     return result.stdout.decode("ascii")
 
 
+def make_signing_key(path):
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(path)], check=True,
+                   capture_output=True, timeout=10)
+    return " ".join(path.with_suffix(".pub").read_text(encoding="ascii").split()[:2])
+
+
 @unittest.skipUnless(os.environ.get("NUMERAI_TEST_HOSTED") == "1", "Docker integration is opt-in")
 class HoldoutIsolationTests(unittest.TestCase):
     def test_feature_only_container_and_separate_scoring(self):
@@ -146,38 +152,82 @@ class HoldoutIsolationTests(unittest.TestCase):
                 holdout.register_cohort("cohort", cohort)
                 scoring = IsolatedHoldoutScoring(registry)
                 scoring.configure("cohort", "dataset", "baseline")
-                scoring.configure_isolation("cohort", image_id)
+                key, other_key = root / "test-holdout-reviewer", root / "other-reviewer"
+                public_key, other_public_key = make_signing_key(key), make_signing_key(other_key)
+                scoring.configure_isolation("cohort", image_id, review_public_key=public_key)
+                with patch.object(scoring, "_inputs", side_effect=AssertionError("unexpected protected input read")):
+                    scoring.configure_isolation("cohort", image_id, review_public_key=public_key)
+                    with self.assertRaisesRegex(ValueError, "key|isolation|fixed"):
+                        scoring.configure_isolation("cohort", image_id, review_public_key=other_public_key)
                 query = holdout.reserve("cohort", candidate_id)
                 holdout.claim(query, "job")
                 evidence = {"point_in_time_sha256": "1" * 64, "holdout_independence_sha256": "2" * 64,
                             "candidate_reproducibility_sha256": "3" * 64}
-                key = root / "test-holdout-reviewer"
-                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True,
-                               capture_output=True, timeout=10)
-                public_key = " ".join(key.with_suffix(".pub").read_text(encoding="ascii").split()[:2])
                 message = review_payload(registry.connection, query, evidence)
                 signature = sign_statement(key, message)
+                wrong_signature = sign_statement(other_key, message)
                 review = verify_review(registry.connection, query, evidence, public_key, signature)
                 self.assertEqual(review, {"candidate_id": candidate_id, "approved": True,
                                           "receipt_sha256": hashlib.sha256(message).hexdigest()})
                 review_options = {"review_public_key": public_key, "review_evidence": evidence,
                                   "review_signature": signature}
+                inference = root / "inference"
                 with self.assertRaisesRegex(ValueError, "use score_and_finish_isolated"):
                     scoring.score_and_finish(query, policy, review)
-                with self.assertRaisesRegex(ValueError, "policy does not match"):
-                    scoring.score_and_finish_isolated(query, dict(policy, min_dates=2), review, root / "inference")
-                self.assertIsNone(registry.connection.execute("SELECT 1 FROM holdout_inference_starts WHERE query_id = ?", (query,)).fetchone())
-                self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
+                with patch.object(scoring, "_inputs", side_effect=AssertionError("unexpected protected input read")):
+                    with self.assertRaisesRegex(ValueError, "signature"):
+                        scoring.score_and_finish_isolated(query, policy, evidence, inference)
+                    with self.assertRaisesRegex(ValueError, "evidence|review"):
+                        scoring.score_and_finish_isolated(query, policy, review, inference, signature=signature)
+                    with self.assertRaisesRegex(ValueError, "signature|key"):
+                        scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=wrong_signature)
+                    with self.assertRaisesRegex(ValueError, "key|review"):
+                        verify_review(registry.connection, query, evidence, other_public_key, wrong_signature)
+                    with self.assertRaisesRegex(ValueError, "policy does not match"):
+                        scoring.score_and_finish_isolated(query, dict(policy, min_dates=2), evidence, inference, signature=signature)
+                approval_sql = "SELECT * FROM holdout_score_approvals WHERE query_id = ?"
+                self.assertIsNone(registry.connection.execute(approval_sql, (query,)).fetchone())
+                self.assertIsNone(registry.connection.execute("SELECT 1 FROM holdout_inference_starts WHERE query_id = ?",
+                                                              (query,)).fetchone())
+                self.assertFalse(inference.exists())
+
+                read_inputs = scoring._inputs
+
+                def read_after_approval(cohort_id):
+                    self.assertIsNotNone(registry.connection.execute(approval_sql, (query,)).fetchone())
+                    return read_inputs(cohort_id)
+
+                with patch.object(scoring, "_inputs", side_effect=read_after_approval):
+                    self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature), "pass")
+                approved = registry.connection.execute(approval_sql, (query,)).fetchone()
+                self.assertIsNotNone(approved)
                 self.assertEqual(holdout.get_protected_receipt(query)["review"], review)
                 scoring.verify(query, candidate_id)
+                with patch.object(scoring, "_inputs", side_effect=AssertionError("unexpected protected input read")):
+                    registry.connection.execute("SAVEPOINT missing_approval")
+                    try:
+                        registry.connection.execute("DELETE FROM holdout_score_approvals WHERE query_id = ?", (query,))
+                        with self.assertRaisesRegex(ValueError, "approval.*missing"):
+                            scoring.verify(query, candidate_id)
+                        with self.assertRaisesRegex(ValueError, "approval.*missing"):
+                            verify_metrics(scoring, query)
+                    finally:
+                        registry.connection.execute("ROLLBACK TO missing_approval")
+                        registry.connection.execute("RELEASE missing_approval")
                 database = root / "registry.sqlite"
                 before_replay = database.read_bytes()
                 verify_metrics(scoring, query)
                 self.assertEqual(database.read_bytes(), before_replay)
-                self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
+                self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature), "pass")
                 attempt = registry.get_attempt("holdout-inference:" + query)
                 registry.connection.execute("DELETE FROM holdout_scoring_proofs WHERE query_id = ?", (query,))
-                self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
+                alternate = dict(evidence, point_in_time_sha256="4" * 64)
+                alternate_signature = sign_statement(key, review_payload(registry.connection, query, alternate))
+                with patch.object(scoring, "_inputs", side_effect=AssertionError("unexpected protected input read")):
+                    with self.assertRaisesRegex(ValueError, "different review"):
+                        scoring.score_and_finish_isolated(query, policy, alternate, inference, signature=alternate_signature)
+                self.assertEqual(registry.connection.execute(approval_sql, (query,)).fetchone(), approved)
+                self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature), "pass")
                 self.assertEqual(registry.get_attempt("holdout-inference:" + query), attempt)
                 registry.connection.execute("DELETE FROM holdout_scoring_proofs WHERE query_id = ?", (query,))
                 predictions = root / "inference/output/predictions.parquet"
@@ -186,9 +236,9 @@ class HoldoutIsolationTests(unittest.TestCase):
                 changed.loc[0, "candidate"] = 0.123456789
                 changed.to_parquet(predictions, index=False)
                 with self.assertRaisesRegex(ValueError, "checkpoint differs"):
-                    scoring.score_and_finish_isolated(query, policy, review, root / "inference")
+                    scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature)
                 predictions.write_bytes(original_predictions)
-                self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
+                self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature), "pass")
                 package_sha256 = self.bind_fixture_package(registry, candidate_id, root / "package-probe")
                 deployment = self.assert_review_gates_deployment(registry, candidate_id, query, package_sha256,
                                                                   review_options, key)
@@ -200,7 +250,7 @@ class HoldoutIsolationTests(unittest.TestCase):
                 registry.connection.execute("DELETE FROM holdout_scoring_proofs WHERE query_id = ?", (query,))
                 registry.connection.execute("DELETE FROM holdout_inference_checkpoints WHERE query_id = ?", (query,))
                 with self.assertRaisesRegex(ValueError, "manual reconciliation"):
-                    scoring.score_and_finish_isolated(query, policy, review, root / "inference")
+                    scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature)
                 self.assertEqual(registry.get_attempt("holdout-inference:" + query), attempt)
             finally:
                 if query is not None:
