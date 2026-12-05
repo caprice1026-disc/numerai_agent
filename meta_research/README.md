@@ -4,6 +4,8 @@
 
 `shadow.compare` は入力に矛盾がないか検査するが、申告された条件・データの非重複・使用量の完全性を独立には証明しない。そのため `constraint_clean` は申告された違反の有無を示し、採用可否を表す `eligible` は常に false とする。
 
+`research_evidence` は既露出の実研究 trial の baseline と候補について、保存モデル・予測・入力・完了 job と scorer を再照合し、開発用の限定要約を作る。未使用 suite や使用量の完全性は証明しない。[検証範囲と実行結果](../.agent/meta-research-evidence.md)を参照。
+
 探索戦略、prompt、memory検索、Skillsの改善案と比較を保存する。
 
 基礎ループの後に導入する。固定評価・権限・予算は自己変更対象外で、比較は別suite・同一予算で行う。
