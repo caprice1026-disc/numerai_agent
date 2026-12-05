@@ -1,8 +1,10 @@
+from contextlib import closing
 import os
 import hashlib
 from importlib.metadata import version
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -14,11 +16,21 @@ import pandas as pd
 from evaluation.scorer import score
 from evaluation.candidate import CandidateFiles
 from evaluation.holdout import HoldoutLedger, policy_hash
+from evaluation.holdout_review import NAMESPACE, review_payload, verify_review
 from evaluation.isolated_holdout import IsolatedHoldoutScoring
 from deployment import package, predict
+from deployment.probe_binding import MODULES, bind
 from deployment.provenance import VerifiedDeploymentLedger
+from orchestrator.container_runner import execute
 from orchestrator.holdout_inference import run
+from orchestrator.real_candidate_package_probe import ROOT, TRAINING_IMAGE, WORKER, _write_inputs
 from registry.store import Registry
+
+
+def sign_review(key, message):
+    result = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", NAMESPACE],
+                            input=message, capture_output=True, check=True, timeout=10)
+    return result.stdout.decode("ascii")
 
 
 @unittest.skipUnless(os.environ.get("NUMERAI_TEST_HOSTED") == "1", "Docker integration is opt-in")
@@ -80,6 +92,7 @@ class HoldoutIsolationTests(unittest.TestCase):
                     pass
                 registry.close()
 
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "local OpenSSH is needed to verify the holdout review")
     def test_isolated_scoring_is_bound_to_ledger_and_frozen_inputs(self):
         image = os.environ.get("NUMERAI_TOY_IMAGE", "numerai-toy-runner:local")
         image_id = subprocess.check_output(["docker", "image", "inspect", image, "--format", "{{.Id}}"], text=True).strip()
@@ -131,13 +144,26 @@ class HoldoutIsolationTests(unittest.TestCase):
                 scoring.configure_isolation("cohort", image_id)
                 query = holdout.reserve("cohort", candidate_id)
                 holdout.claim(query, "job")
-                review = {"candidate_id": candidate_id, "approved": True, "receipt_sha256": "f" * 64}
+                evidence = {"point_in_time_sha256": "1" * 64, "holdout_independence_sha256": "2" * 64,
+                            "candidate_reproducibility_sha256": "3" * 64}
+                key = root / "test-holdout-reviewer"
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True,
+                               capture_output=True, timeout=10)
+                public_key = " ".join(key.with_suffix(".pub").read_text(encoding="ascii").split()[:2])
+                message = review_payload(registry.connection, query, evidence)
+                signature = sign_review(key, message)
+                review = verify_review(registry.connection, query, evidence, public_key, signature)
+                self.assertEqual(review, {"candidate_id": candidate_id, "approved": True,
+                                          "receipt_sha256": hashlib.sha256(message).hexdigest()})
+                review_options = {"review_public_key": public_key, "review_evidence": evidence,
+                                  "review_signature": signature}
                 with self.assertRaisesRegex(ValueError, "use score_and_finish_isolated"):
                     scoring.score_and_finish(query, policy, review)
                 with self.assertRaisesRegex(ValueError, "policy does not match"):
                     scoring.score_and_finish_isolated(query, dict(policy, min_dates=2), review, root / "inference")
                 self.assertIsNone(registry.connection.execute("SELECT 1 FROM holdout_inference_starts WHERE query_id = ?", (query,)).fetchone())
                 self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
+                self.assertEqual(holdout.get_protected_receipt(query)["review"], review)
                 scoring.verify(query, candidate_id)
                 self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
                 attempt = registry.get_attempt("holdout-inference:" + query)
@@ -154,9 +180,8 @@ class HoldoutIsolationTests(unittest.TestCase):
                     scoring.score_and_finish_isolated(query, policy, review, root / "inference")
                 predictions.write_bytes(original_predictions)
                 self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
-                with self.assertRaisesRegex(ValueError, "independent review evidence is not verified"):
-                    VerifiedDeploymentLedger(registry).prepare("request", "model", 1413, candidate_id, query,
-                                                               "d" * 64, {"synthetic": True})
+                package_sha256 = self.bind_fixture_package(registry, candidate_id, root / "package-probe")
+                self.assert_review_gates_deployment(registry, candidate_id, query, package_sha256, review_options, key)
                 predictions.write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "predictions are missing or inconsistent"):
                     scoring.verify(query, candidate_id)
@@ -174,6 +199,58 @@ class HoldoutIsolationTests(unittest.TestCase):
                     except ValueError:
                         pass
                 registry.close()
+
+    def bind_fixture_package(self, registry, candidate_id, probe):
+        probe.mkdir()
+        inputs, outputs = probe / "package-input", probe / "package-output"
+        contents = CandidateFiles(registry).read(candidate_id)
+        _write_inputs(inputs, {"worker.py": WORKER.encode(),
+                               "settings.json": json.dumps({"candidate_id": candidate_id}, sort_keys=True).encode(),
+                               **{"components/" + name: content for name, content in contents.items()},
+                               **{name: (ROOT / name).read_bytes() for name in MODULES}})
+        outputs.mkdir()
+        job = "numerai-holdout-package-" + hashlib.sha256(str(probe).encode()).hexdigest()[:20]
+        try:
+            with closing(Registry(probe / "registry.sqlite")) as source:
+                source.register_trial("package-probe", {"candidate_id": candidate_id, "training_image": TRAINING_IMAGE})
+                source.transition("package-probe", "start", "running", {})
+                source.reserve_attempt("package", "package", "package-probe", "package", job)
+                result = execute(source, "package", TRAINING_IMAGE, inputs, outputs, ["python", "/input/worker.py"],
+                                 1, 4096, 120, trusted_image_ids=[TRAINING_IMAGE])
+                self.assertEqual((result["exit_code"], result["timed_out"]), (0, False))
+                source.register_artifact("package", "package-probe", "package", outputs / "candidate.pkl", "research")
+                source.register_artifact("package-report", "package-probe", "report", outputs / "package.json", "research")
+                source.transition("package-probe", "complete", "succeeded", {})
+            return bind(registry, candidate_id, probe, "submission-package", "synthetic")
+        finally:
+            subprocess.run(["docker", "rm", "-f", job], capture_output=True, check=False, timeout=15)
+
+    def assert_review_gates_deployment(self, registry, candidate_id, query, package_sha256, review_options, key):
+        request = {"request_id": "request", "model_id": "model", "round_number": 1413, "candidate_id": candidate_id,
+                   "holdout_query_id": query, "package_sha256": package_sha256, "spec": {"synthetic": True}}
+        with self.assertRaisesRegex(ValueError, "independent review evidence is not verified"):
+            VerifiedDeploymentLedger(registry).prepare(**request)
+
+        changed = dict(review_options["review_evidence"], point_in_time_sha256="4" * 64)
+        mismatched = dict(review_options, review_evidence=changed)
+        with self.assertRaisesRegex(ValueError, "review|signature"):
+            VerifiedDeploymentLedger(registry, **mismatched).prepare(**request)
+        mismatched["review_signature"] = sign_review(key, review_payload(registry.connection, query, changed))
+        with self.assertRaisesRegex(ValueError, "review|receipt"):
+            VerifiedDeploymentLedger(registry, **mismatched).prepare(**request)
+
+        deployment = VerifiedDeploymentLedger(registry, **review_options)
+        with self.assertRaisesRegex(ValueError, "package is not bound to candidate"):
+            deployment.prepare(**dict(request, package_sha256="d" * 64))
+        self.assertIsNone(registry.connection.execute("SELECT 1 FROM deployment_requests").fetchone())
+        deployment.prepare(**request)
+        prepared = deployment.get_request("request")
+        self.assertEqual((prepared["state"], prepared["candidate_id"], prepared["package_sha256"]),
+                         ("prepared", candidate_id, package_sha256))
+        self.assertIsNone(prepared["remote_id"])
+        with self.assertRaisesRegex(ValueError, "signed independent review differs"):
+            VerifiedDeploymentLedger(registry, **mismatched).claim_send("request")
+        self.assertEqual(deployment.get_request("request"), prepared)
 
 
 if __name__ == "__main__":

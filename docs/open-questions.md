@@ -9,7 +9,7 @@
 | Q01 | SDK/runtime採用版 | 公式Python SDKとthread APIを確認。ローカルalpha CLIの静的schemaを調査 | stableの組合せを固定し、toy課題で互換性・schemaを確認 | Phase 1 |
 | Q02 | 子threadのusage集計 | 観測手段はあるが、親streamだけで全量取れる保証を確認していない | 親子ID付きでusageと費用計測の対応を確認。不明を0扱いしない | Phase 1、予算制御 |
 | Q03 | Codex認証・利用枠 | ローカルのSDK疎通と独立セッションを試験済み | 運用時の利用枠と実行環境を確定。秘密はGit外 | Phase 1 |
-| Q04 | Reviewerの独立性 | 新規threadだけでは共通memory・Skills・設定が残り得る | 専用設定・資料snapshot・閲覧範囲を確認 | Phase 1/6 |
+| Q04 | Reviewerの独立性 | 限定資料を使う独立sessionと、署名で照会・候補・固定評価条件を照合する経路がある | 本番の評価者、専用設定、資料snapshot、閲覧範囲を確認 | Phase 1/6 |
 | Q05 | runtimeイベント名 | 公式文書と調査環境schemaに名称差がある | 採用版の実イベントをfixture化し、未知のeventでも監査を失わない | Phase 1 |
 | Q06 | 研究環境のネットワーク境界 | 公開targetの再取得は封印を破る | retrieval broker / 事前資料とデータ取得の認可を分離する | Phase 2の研究用データ提供前に開始、Phase 5開始前に確認、Phase 6で本格受入 |
 

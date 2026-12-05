@@ -1,10 +1,12 @@
 """検証済み候補から固定された予測関数を生成する。"""
 
 import hashlib
+import json
 
 from deployment import package
 from deployment.ledger import DeploymentLedger
 from evaluation.candidate import CandidateFiles, inference_spec
+from evaluation.holdout_review import verify_review
 from evaluation.isolated_holdout import IsolatedHoldoutScoring
 from registry.store import _now
 
@@ -90,11 +92,12 @@ class CandidatePackages:
 class VerifiedDeploymentLedger(DeploymentLedger):
     """ファイルの来歴を照合する提出状態台帳。実送信は行わない。"""
 
-    def __init__(self, registry):
+    def __init__(self, registry, *, review_public_key=None, review_evidence=None, review_signature=None):
         super().__init__(registry)
         self.registry = registry
         self.packages = CandidatePackages(registry)
         self.scoring = IsolatedHoldoutScoring(registry)
+        self._review = (review_evidence, review_public_key, review_signature)
 
     def _check_holdout(self, candidate_id, query_id):
         super()._check_holdout(candidate_id, query_id)
@@ -102,7 +105,12 @@ class VerifiedDeploymentLedger(DeploymentLedger):
         self._check_review(candidate_id, query_id)
 
     def _check_review(self, candidate_id, query_id):
-        raise ValueError("independent review evidence is not verified")
+        if any(item is None for item in self._review):
+            raise ValueError("independent review evidence is not verified")
+        review = verify_review(self.connection, query_id, *self._review)
+        receipt, = self.connection.execute("SELECT receipt_json FROM holdout_receipts WHERE query_id = ?", (query_id,)).fetchone()
+        if review["candidate_id"] != candidate_id or json.loads(receipt)["review"] != review:
+            raise ValueError("signed independent review differs from the holdout receipt")
 
     def _check_package(self, candidate_id, package_sha256):
         self.packages.verify(candidate_id, package_sha256, self.registry)

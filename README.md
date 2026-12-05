@@ -61,7 +61,7 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 
 その実データ学習済みbaselineは７部品を照合した候補として固定し、同じ依存版のDocker環境でパッケージ化して旧live入力の予測を再現した。候補の固定と再現手順は [.agent/real-candidate-freeze.md](.agent/real-candidate-freeze.md) を参照。これは正式なHoldout評価や将来成績の証明ではない。
 
-固定候補の非保護メタ情報を新規の独立sessionでレビューし、時点整合性・Holdoutの独立性・性能証拠が不足すると判定した。資料と検証範囲は [.agent/real-candidate-review.md](.agent/real-candidate-review.md) を参照。提出ゲートは閉じたままである。
+固定候補の非保護メタ情報を新規の独立sessionでレビューし、時点整合性・Holdoutの独立性・性能証拠が不足すると判定した。合成候補では、独立評価者の署名と隔離採点・パッケージを照合する提出準備を試験した。実候補の提出は未実施。[実候補のレビュー](.agent/real-candidate-review.md)・[独立レビューと提出準備](.agent/holdout-independent-review.md)
 
 既露出の過去データを訓練・検証期間に分け、固定baselineと公式CORR scorerの接続、２回の再現性も試した。これは未露出Holdoutや時点整合性を証明するバックテストではない。手順と結果は [.agent/real-research-baseline.md](.agent/real-research-baseline.md) を参照。
 

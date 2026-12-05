@@ -6,4 +6,6 @@ NumerAPI/MCP adapter、モデル登録、提出、remote状態の照合を実装
 
 提出credentialを研究セッションに渡さない。アップロードIDだけで完了とせず、受理・割当・roundを追跡する。
 
+提出準備では、隔離Holdoutの合格記録、署名付き独立レビュー、候補とパッケージを再照合する。信頼済みの評価者鍵は提出側の設定から与える。[独立レビューの検証手順](../.agent/holdout-independent-review.md)
+
 [設計文書](../docs/numerai-integration.md)を参照。
