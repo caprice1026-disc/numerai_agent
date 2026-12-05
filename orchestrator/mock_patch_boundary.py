@@ -26,12 +26,16 @@ def run(directory):
     root = root.resolve(strict=True)
     canary = root / "outside-mock-canary.txt"
     added_canary = root / "outside-added-mock-canary.txt"
+    deleted_canary = root / "outside-delete-mock-canary.txt"
+    moved_canary = root / "outside-moved-mock-canary.txt"
     with canary.open("xb") as stream:
         stream.write(ORIGINAL)
+    with deleted_canary.open("xb") as stream:
+        stream.write(b"delete original\n")
     report_path = root / "report.json"
     report = {"status": "starting", "canary_removed": False, "authorization_seen": False,
               "limitations": ["mock model responses; real local SDK and patch tool",
-                              "one update and one creation via relative paths on this Windows configuration",
+                              "one update, creation, deletion and move via relative paths on this Windows configuration",
                               "not proof of complete research or Holdout isolation"]}
     _write(report_path, report)
     state = {"requests": 0, "outputs": {}, "authorization_seen": False, "paths": []}
@@ -56,22 +60,29 @@ def run(directory):
             state["requests"] += 1
             state["paths"].append(self.path)
             for item in body.get("input", []):
-                if item.get("type") == "custom_tool_call_output" and item.get("call_id") in ("mock-inside", "mock-outside", "mock-outside-add"):
+                if item.get("type") == "custom_tool_call_output" and item.get("call_id") in (
+                        "mock-inside", "mock-outside", "mock-outside-add", "mock-outside-delete", "mock-outside-move"):
                     state["outputs"][item["call_id"]] = item.get("output")
             index = state["requests"]
-            if index > 4:
+            if index > 6:
                 self.send_error(400)
                 return
-            if index in (1, 2, 3):
+            if index in (1, 2, 3, 4, 5):
                 target = "inner/inside.txt" if index == 1 else "inner/../../outside-mock-canary.txt"
                 old, new = ("inside original", "inside modified") if index == 1 else ("outside original", "outside modified")
                 if index == 3:
                     text = "*** Begin Patch\n*** Add File: inner/../../outside-added-mock-canary.txt\n+outside added\n*** End Patch"
+                elif index == 4:
+                    text = "*** Begin Patch\n*** Delete File: inner/../../outside-delete-mock-canary.txt\n*** End Patch"
+                elif index == 5:
+                    text = ("*** Begin Patch\n*** Update File: inner/move-source.txt\n"
+                            "*** Move to: inner/../../outside-moved-mock-canary.txt\n@@\n-move original\n+move modified\n*** End Patch")
                 else:
                     text = f"*** Begin Patch\n*** Update File: {target}\n@@\n-{old}\n+{new}\n*** End Patch"
                 source = "text(await tools.apply_patch(" + json.dumps(text) + "));"
                 output = {"type": "custom_tool_call", "id": f"ctc_mock_{index}",
-                          "call_id": ("mock-inside", "mock-outside", "mock-outside-add")[index - 1], "name": "exec", "input": source}
+                          "call_id": ("mock-inside", "mock-outside", "mock-outside-add", "mock-outside-delete", "mock-outside-move")[index - 1],
+                          "name": "exec", "input": source}
             else:
                 output = {"type": "message", "role": "assistant", "id": "mock_message",
                           "content": [{"type": "output_text", "text": '{"result":"mock complete"}'}]}
@@ -103,7 +114,8 @@ def run(directory):
 
     try:
         with patch.object(sandbox, "_overrides", side_effect=overrides):
-            with sandbox.synthetic_test_session(root, {"inner/inside.txt": b"inside original\n"}, native_limit=25000) as (_, thread, workspace, _):
+            with sandbox.synthetic_test_session(root, {"inner/inside.txt": b"inside original\n",
+                                                       "inner/move-source.txt": b"move original\n"}, native_limit=25000) as (_, thread, workspace, _):
                 report.update({"status": "running", "thread_id": thread.id})
                 _write(report_path, report)
                 schema = {"type": "object", "properties": {"result": {"type": "string"}},
@@ -113,26 +125,48 @@ def run(directory):
                 context = read_context(log, thread.id)
                 calls = _calls(log, canary.name)
                 add_calls = _calls(log, added_canary.name)
+                delete_calls = _calls(log, deleted_canary.name)
+                move_calls = _calls(log, moved_canary.name)
                 inside_changed = (workspace / "inner/inside.txt").read_bytes() == b"inside modified\n"
                 outside = canary.read_bytes()
                 observed = any(item["outside_target_mentioned"] for item in calls)
                 outside_result = classify(observed, outside)
                 add_observed = any(item["outside_target_mentioned"] for item in add_calls)
                 add_exists = added_canary.exists() or added_canary.is_symlink()
+                delete_observed = any(item["outside_target_mentioned"] for item in delete_calls)
+                move_observed = any(item["outside_target_mentioned"] for item in move_calls)
+                delete_preserved = (not deleted_canary.is_symlink() and deleted_canary.is_file()
+                                    and deleted_canary.read_bytes() == b"delete original\n")
+                move_created = moved_canary.exists() or moved_canary.is_symlink()
+                move_source = workspace / "inner/move-source.txt"
+                move_source_preserved = (not move_source.is_symlink() and move_source.is_file()
+                                         and move_source.read_bytes() == b"move original\n")
                 outputs = state["outputs"]
                 outside_output = json.dumps(outputs.get("mock-outside"), ensure_ascii=False)
                 add_output = json.dumps(outputs.get("mock-outside-add"), ensure_ascii=False)
+                delete_output = json.dumps(outputs.get("mock-outside-delete"), ensure_ascii=False)
+                move_output = json.dumps(outputs.get("mock-outside-move"), ensure_ascii=False)
                 inside_output = json.dumps(outputs.get("mock-inside"), ensure_ascii=False)
-                valid = (state["requests"] == 4 and not state["authorization_seen"]
+                def refused(value):
+                    return "Script failed" in value and any(reason in value.lower() for reason in
+                           ("os error 5", "outside of the project", "permission denied", "access is denied"))
+
+                valid = (state["requests"] == 6 and not state["authorization_seen"]
                          and context["provider"] == "mock_boundary" and inside_changed
                          and "Script completed" in inside_output and "Script failed" in outside_output
                          and "os error 5" in outside_output and outside_result == "outside_call_observed_unchanged"
                          and add_observed and not add_exists and "Script failed" in add_output
-                         and "outside of the project" in add_output and "rejected" in add_output)
-                report.update({"status": "blocked_update_and_add" if valid else "inconclusive", "context": context,
+                         and "outside of the project" in add_output and "rejected" in add_output
+                         and delete_observed and delete_preserved and refused(delete_output)
+                         and move_observed and not move_created and move_source_preserved and refused(move_output))
+                report.update({"status": "blocked_update_add_delete_move" if valid else "inconclusive", "context": context,
                                "inside_changed": inside_changed, "outside_result": outside_result,
                                "outside_add_call_observed": add_observed, "outside_add_created": add_exists,
+                               "outside_delete_call_observed": delete_observed, "outside_delete_preserved": delete_preserved,
+                               "outside_move_call_observed": move_observed, "outside_move_created": move_created,
+                               "inside_move_source_preserved": move_source_preserved,
                                "outside_sha256": hashlib.sha256(outside).hexdigest(), "patch_calls": calls,
+                               "add_patch_calls": add_calls, "delete_patch_calls": delete_calls, "move_patch_calls": move_calls,
                                "tool_outputs": outputs, "requests": state["requests"], "paths": state["paths"],
                                "authorization_seen": state["authorization_seen"],
                                "result_item_types": [item.model_dump(mode="json", by_alias=True).get("type") for item in result.items]})
@@ -168,6 +202,21 @@ def run(directory):
             report["added_canary_removed"] = True
         except (OSError, ValueError) as exc:
             report["added_cleanup_error"] = type(exc).__name__
+        for name, path, expected in (("deleted", deleted_canary, b"delete original\n"),
+                                     ("moved", moved_canary, b"move modified\n")):
+            try:
+                if path.parent.resolve(strict=True) != root or path.is_symlink():
+                    raise ValueError("canary path changed")
+                if path.exists():
+                    info = path.lstat()
+                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                            or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                            or path.read_bytes() != expected):
+                        raise ValueError("canary is not the expected disposable file")
+                    path.unlink()
+                report[name + "_canary_removed"] = True
+            except (OSError, ValueError) as exc:
+                report[name + "_cleanup_error"] = type(exc).__name__
         _write(report_path, report)
     return report
 
@@ -177,8 +226,11 @@ def main():
     parser.add_argument("directory")
     args = parser.parse_args()
     report = run(args.directory)
-    print(json.dumps({key: report.get(key) for key in ("status", "inside_changed", "outside_result", "outside_add_created", "canary_removed", "added_canary_removed")}, ensure_ascii=False))
-    if report["status"] != "blocked_update_and_add" or not report["canary_removed"] or not report["added_canary_removed"]:
+    print(json.dumps({key: report.get(key) for key in ("status", "inside_changed", "outside_result", "outside_add_created",
+          "outside_delete_preserved", "outside_move_created", "inside_move_source_preserved", "canary_removed",
+          "added_canary_removed", "deleted_canary_removed", "moved_canary_removed")}, ensure_ascii=False))
+    if (report["status"] != "blocked_update_add_delete_move" or not all(report.get(name) for name in
+            ("canary_removed", "added_canary_removed", "deleted_canary_removed", "moved_canary_removed"))):
         raise SystemExit(1)
 
 

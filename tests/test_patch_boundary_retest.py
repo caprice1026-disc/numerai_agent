@@ -24,13 +24,20 @@ class MockPatchBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=temp_root) as directory:
             self.assertEqual(Path(directory).resolve().parent, temp_root)
             report = run(Path(directory) / "probe")
-            self.assertEqual(report["status"], "blocked_update_and_add")
+            self.assertEqual(report["status"], "blocked_update_add_delete_move")
             self.assertTrue(report["inside_changed"])
             self.assertEqual(report["outside_result"], "outside_call_observed_unchanged")
             self.assertTrue(report["canary_removed"])
             self.assertTrue(report["outside_add_call_observed"])
             self.assertFalse(report["outside_add_created"])
             self.assertTrue(report["added_canary_removed"])
+            self.assertTrue(report["outside_delete_call_observed"])
+            self.assertTrue(report["outside_delete_preserved"])
+            self.assertTrue(report["outside_move_call_observed"])
+            self.assertFalse(report["outside_move_created"])
+            self.assertTrue(report["inside_move_source_preserved"])
+            self.assertTrue(report["deleted_canary_removed"])
+            self.assertTrue(report["moved_canary_removed"])
             self.assertFalse(report["authorization_seen"])
 
 
