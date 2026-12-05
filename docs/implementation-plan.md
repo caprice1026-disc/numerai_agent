@@ -103,6 +103,8 @@ Holdoutはfeature-only inferenceとtrusted scorerを分ける。scorerは生成P
 
 既知の遠隔IDがある要求では、提出IDまたはアップロード・実行トリガー・提出の関係を対象ラウンドで再照合できる。読み取りの観測は送信状態を変えずに台帳へ残す。[遠隔IDからの再照合](../.agent/numerai-remote-reconciliation.md)
 
+評価環境で発行された署名付き提出準備証明は、提出担当者が保護ラベルを持たずに提出先とパッケージを確認するために使う。送信開始時は現在の露出記録を含む根拠を評価環境で再確認する。[提出準備の引き渡し](../deployment/README.md#提出準備の引き渡し)
+
 upload IDを完了証明にせず、受理、validation、割当、対象roundのvalid submissionを追跡する。timeout後はremote状態を照合してから再送する。同じモデル枠・roundへの提出担当を一つにする。
 
 初期はステークなしの観察を提案する。提出・実行の障害と、成熟後のモデル成績を別の監視として扱い、暫定scoreだけで短期にモデルを切り替えない。

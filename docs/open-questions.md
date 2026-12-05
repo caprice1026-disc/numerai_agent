@@ -37,6 +37,7 @@
 | Q19 | v6 Diagnosticsのfield | 文書・SDKに新旧差がある | MCP tools/list、GraphQL schema、実応答を照合 | Phase 7 |
 | Q20 | 利用可能なmodel runtime | 標準ホスト条件と呼出形は確認 | 実際のimage一覧・依存・推論の受理を確認 | Phase 7 |
 | Q21 | Numerai認可scope | 読取・提出・stakingの分離が必要 | 各adapterに必要なscopeだけを付与。任意GraphQLの権限も確認 | Phase 7 |
+| Q21a | 評価環境と提出環境の分離 | 署名付き準備証明は提出先とパッケージを保護ラベル無しで照合できる | 本番の実行主体、鍵の配備と更新、評価台帳のアクセス制御、送信開始時の再検証を確認 | Phase 6/7 |
 | Q22 | round別score configuration | v6のneutral指標への移行説明あり。旧roundは旧設定 | live API応答とroundへ紐付け、重みをコードへ恒久固定しない | Phase 7 |
 | Q23 | ライブ昇格とrollback | offline winnerとlive championを分ける | 欠損提出・障害・成熟後の劣化に対する条件を事前定義 | Phase 7 |
 

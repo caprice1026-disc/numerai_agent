@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -16,11 +17,13 @@ import pandas as pd
 
 from evaluation.scorer import score
 from evaluation.candidate import CandidateFiles
+from evaluation.deployment_handoff import build_handoff
 from evaluation.holdout import HoldoutLedger, policy_hash
 from evaluation.holdout_replay import verify_metrics
 from evaluation.holdout_review import NAMESPACE, review_payload, verify_review
 from evaluation.isolated_holdout import IsolatedHoldoutScoring
 from deployment import package, predict
+from deployment.handoff import NAMESPACE as HANDOFF_NAMESPACE, verify_handoff
 from deployment.probe_binding import MODULES, bind
 from deployment.provenance import VerifiedDeploymentLedger
 from orchestrator.container_runner import execute
@@ -29,8 +32,8 @@ from orchestrator.real_candidate_package_probe import ROOT, TRAINING_IMAGE, WORK
 from registry.store import Registry
 
 
-def sign_review(key, message):
-    result = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", NAMESPACE],
+def sign_statement(key, message, *, namespace=NAMESPACE):
+    result = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", namespace],
                             input=message, capture_output=True, check=True, timeout=10)
     return result.stdout.decode("ascii")
 
@@ -153,7 +156,7 @@ class HoldoutIsolationTests(unittest.TestCase):
                                capture_output=True, timeout=10)
                 public_key = " ".join(key.with_suffix(".pub").read_text(encoding="ascii").split()[:2])
                 message = review_payload(registry.connection, query, evidence)
-                signature = sign_review(key, message)
+                signature = sign_statement(key, message)
                 review = verify_review(registry.connection, query, evidence, public_key, signature)
                 self.assertEqual(review, {"candidate_id": candidate_id, "approved": True,
                                           "receipt_sha256": hashlib.sha256(message).hexdigest()})
@@ -187,7 +190,9 @@ class HoldoutIsolationTests(unittest.TestCase):
                 predictions.write_bytes(original_predictions)
                 self.assertEqual(scoring.score_and_finish_isolated(query, policy, review, root / "inference"), "pass")
                 package_sha256 = self.bind_fixture_package(registry, candidate_id, root / "package-probe")
-                self.assert_review_gates_deployment(registry, candidate_id, query, package_sha256, review_options, key)
+                deployment = self.assert_review_gates_deployment(registry, candidate_id, query, package_sha256,
+                                                                  review_options, key)
+                self.assert_verified_handoff(deployment, root / "receiver", key, review_options)
                 predictions.write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "predictions are missing or inconsistent"):
                     scoring.verify(query, candidate_id)
@@ -241,7 +246,7 @@ class HoldoutIsolationTests(unittest.TestCase):
         mismatched = dict(review_options, review_evidence=changed)
         with self.assertRaisesRegex(ValueError, "review|signature"):
             VerifiedDeploymentLedger(registry, **mismatched).prepare(**request)
-        mismatched["review_signature"] = sign_review(key, review_payload(registry.connection, query, changed))
+        mismatched["review_signature"] = sign_statement(key, review_payload(registry.connection, query, changed))
         with self.assertRaisesRegex(ValueError, "review|receipt"):
             VerifiedDeploymentLedger(registry, **mismatched).prepare(**request)
 
@@ -266,6 +271,82 @@ class HoldoutIsolationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "isolated holdout metrics differ from replayed predictions"):
                 deployment.claim_send("request")
         self.assertEqual(deployment.get_request("request"), prepared)
+        return deployment
+
+    def assert_verified_handoff(self, deployment, receiver, key, review_options):
+        request_id = "request"
+        request = deployment.get_request(request_id)
+        database = receiver.parent / "registry.sqlite"
+        before = database.read_bytes()
+        payload = build_handoff(deployment, request_id)
+        evidence = receiver.parent / "review-evidence.json"
+        evidence.write_text(json.dumps(review_options["review_evidence"]), encoding="utf-8")
+        review_signature = receiver.parent / "review.sig"
+        review_signature.write_text(review_options["review_signature"], encoding="ascii")
+        evaluator_key = receiver.parent / "evaluator"
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(evaluator_key)],
+                       check=True, capture_output=True, timeout=10)
+        signature = sign_statement(evaluator_key, payload, namespace=HANDOFF_NAMESPACE)
+        artifact_id, = deployment.registry.connection.execute(
+            "SELECT artifact_id FROM candidate_packages WHERE candidate_id = ? AND sha256 = ?",
+            (request["candidate_id"], request["package_sha256"])).fetchone()
+        artifact = deployment.registry.get_artifact(artifact_id)
+
+        receiver.mkdir()
+        transferred_package = receiver / "candidate.pkl"
+        manifest = receiver / "handoff.json"
+        signature_file = receiver / "handoff.sig"
+        trusted_key = receiver / "evaluator.pub"
+        shutil.copyfile(artifact["path"], transferred_package)
+        shutil.copyfile(evaluator_key.with_suffix(".pub"), trusted_key)
+        result = subprocess.run([sys.executable, "-X", "utf8", "-B", "-m", "evaluation.deployment_handoff",
+                                 str(database), request_id, str(key.with_suffix(".pub")), str(evidence),
+                                 str(review_signature), str(manifest)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(manifest.read_bytes(), payload)
+        signature_file.write_bytes(signature.encode("ascii"))
+        self.assertEqual({path.name for path in receiver.iterdir()},
+                         {transferred_package.name, manifest.name, signature_file.name, trusted_key.name})
+
+        public_key = " ".join(trusted_key.read_text(encoding="ascii").split()[:2])
+        arguments = (manifest.read_bytes(), public_key, signature_file.read_text(encoding="ascii"), transferred_package)
+        identity = {"request_id": request_id, "model_id": request["model_id"], "round_number": request["round_number"]}
+        observed = verify_handoff(*arguments, **identity)
+        self.assertEqual(observed["scope"], "deployment_preparation")
+        self.assertEqual(observed["package_sha256"], request["package_sha256"])
+        self.assertNotIn(b'"metrics"', payload)
+        with self.assertRaises(ValueError):
+            verify_handoff(*arguments, **dict(identity, request_id="another-request"))
+        changed_package = receiver.parent / "changed-candidate.pkl"
+        changed_package.write_bytes(b"changed transfer fixture")
+        with self.assertRaises(ValueError):
+            verify_handoff(*arguments[:3], changed_package, **identity)
+
+        # Branch the synthetic ledger so the unexposed checkpoint recovery tests can still run.
+        with closing(Registry(receiver.parent / "exposure-registry.sqlite")) as exposed_registry:
+            deployment.registry.connection.backup(exposed_registry.connection)
+            exposed_deployment = VerifiedDeploymentLedger(exposed_registry, **review_options)
+            holdout = HoldoutLedger(exposed_registry)
+            query = request["holdout_query_id"]
+            exposed_deployment.prepare("other-request", "other-model", request["round_number"], request["candidate_id"],
+                                       query, request["package_sha256"], request["spec"])
+            self.assertTrue(exposed_deployment.claim_send("other-request"))
+            with self.assertRaisesRegex(ValueError, "not prepared for handoff"):
+                build_handoff(exposed_deployment, "other-request")
+            self.assertEqual(exposed_deployment.get_request("other-request")["state"], "sending")
+
+            cohort = holdout.get_protected_receipt(query)["cohort"]
+            exposure = {field: cohort[field] for field in ("start", "end", "label_start", "label_end", "target")}
+            holdout.record_exposure("late-exposure", {**exposure, "source": "fixture", "evidence_sha256": "e" * 64})
+            with self.assertRaisesRegex(ValueError, "no matching passed holdout"):
+                build_handoff(exposed_deployment, request_id)
+            with self.assertRaisesRegex(ValueError, "no matching passed holdout"):
+                exposed_deployment.claim_send(request_id)
+            self.assertEqual(exposed_deployment.get_request(request_id), request)
+            self.assertEqual(verify_handoff(*arguments, **identity), observed)
+
+        self.assertEqual(deployment.get_request(request_id), request)
+        self.assertEqual(database.read_bytes(), before)
 
 
 if __name__ == "__main__":

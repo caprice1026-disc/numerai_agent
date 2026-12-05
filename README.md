@@ -63,6 +63,8 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 
 固定候補の非保護メタ情報を新規の独立sessionでレビューし、時点整合性・Holdoutの独立性・性能証拠が不足すると判定した。合成候補では、独立評価者の署名と隔離採点・パッケージを照合する提出準備を試験した。実候補の提出は未実施。[実候補のレビュー](.agent/real-candidate-review.md)・[独立レビューと提出準備](.agent/holdout-independent-review.md)
 
+評価環境で再検証した提出準備を署名付きで引き渡し、受取側で保護ラベルにアクセスせず、提出先とパッケージを照合できる。[引き渡し手順](deployment/README.md#提出準備の引き渡し)
+
 既露出の過去データを訓練・検証期間に分け、固定baselineと公式CORR scorerの接続、２回の再現性も試した。これは未露出Holdoutや時点整合性を証明するバックテストではない。手順と結果は [.agent/real-research-baseline.md](.agent/real-research-baseline.md) を参照。
 
 同じ既露出データで木の葉の最大数を15から7に変更した候補も比較した。固定baselineと同じ対象・採点器を使った予備結果と制約は [.agent/real-research-comparison.md](.agent/real-research-comparison.md) に記録している。

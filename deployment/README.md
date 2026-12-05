@@ -6,6 +6,23 @@
 
 提出credentialを研究セッションに渡さない。アップロードIDだけで完了とせず、受理・割当・roundを追跡する。
 
-提出準備では、隔離Holdoutの合格記録、署名付き独立レビュー、候補とパッケージを照合する。評価側の固定ラベルと保存予測から採点値を再計算し、記録と一致することを確認する。信頼済みの評価者鍵は提出側の設定から与える。[独立レビューの検証手順](../.agent/holdout-independent-review.md)・[採点結果の再照合](../.agent/holdout-metric-replay.md)
+提出準備では、隔離Holdoutの合格記録、署名付き独立レビュー、候補とパッケージを照合する。評価側の固定ラベルと保存予測から採点値を再計算し、記録と一致することを確認する。独立レビューの公開鍵は信頼済みの設定から与える。[独立レビューの検証手順](../.agent/holdout-independent-review.md)・[採点結果の再照合](../.agent/holdout-metric-replay.md)
+
+## 提出準備の引き渡し
+
+評価環境で、準備済みの要求を再検証して証明を作る。提出準備時に使った独立レビューの公開鍵、証拠資料のハッシュを含む JSON、署名を指定する。発行を担当する評価者は、予定していたモデルとラウンドを確認してから自身の鍵で証明に署名する。
+
+```powershell
+python -m evaluation.deployment_handoff protected.sqlite request-id reviewer.pub review-evidence.json review.sig handoff.json
+ssh-keygen -Y sign -f evaluator.key -n numerai-agent-deployment-handoff-v1 handoff.json
+```
+
+提出担当者は証明、署名、パッケージを受け取る。事前に登録した発行者の公開鍵と、提出計画の要求 ID・モデル ID・ラウンドを自分の設定から指定する。検証に成功すると照合済みの JSON が表示される。
+
+```powershell
+python -m deployment.handoff handoff.json handoff.json.sig evaluator.pub candidate.pkl request-id model-id 1413
+```
+
+証明には提出先、候補と照会の識別子、設定・採点資料・パッケージのハッシュが入る。提出担当者は台帳やラベルを持たずに検証できる。発行後の露出やラウンドの受付状態は別途確認する。送信開始時は評価台帳の `claim_send` で採点、承認、露出、パッケージを再検証する。
 
 [設計文書](../docs/numerai-integration.md)を参照。
