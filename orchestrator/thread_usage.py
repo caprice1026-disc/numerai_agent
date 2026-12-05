@@ -13,11 +13,17 @@ from orchestrator.sdk_probe import RESTRICTED_CONFIG
 from registry.store import Registry
 
 
-def _read_records(path, thread_id, turn_ids):
+USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
+SDK_FIELDS = (*USAGE_FIELDS, "cache_write_input_tokens")
+
+
+def _read_records(path, thread_id, turn_ids, *, sdk_usage=None):
     before = path.stat()
     totals = {}
     response_ids = set()
     cumulative = 0
+    sdk_total = dict.fromkeys(SDK_FIELDS, 0)
+    sdk_last = None
     has_meta = False
     with path.open(encoding="utf-8") as stream:
         for line in stream:
@@ -37,10 +43,17 @@ def _read_records(path, thread_id, turn_ids):
             if (turn_id not in turn_ids or not isinstance(response_id, str) or not response_id
                     or response_id in response_ids or not isinstance(usage, dict)):
                 raise ValueError("thread token record has invalid turn or response identity")
-            values = [usage.get(name) for name in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")]
+            values = [usage.get(name) for name in USAGE_FIELDS]
             if (any(type(value) is not int or value < 0 for value in values)
                     or values[1] > values[0] or values[3] > values[2] or values[4] != values[0] + values[2]):
                 raise ValueError("thread token record has invalid values")
+            if sdk_usage is not None:
+                cache_write = usage.get("cache_write_input_tokens")
+                if type(cache_write) is not int or not 0 <= cache_write <= values[0]:
+                    raise ValueError("thread token record has invalid cache write usage")
+                sdk_last = dict(zip(SDK_FIELDS, (*values, cache_write)))
+                for key, count in sdk_last.items():
+                    sdk_total[key] += count
             response_ids.add(response_id)
             cumulative += values[4]
             totals[turn_id] = totals.get(turn_id, 0) + values[4]
@@ -54,6 +67,8 @@ def _read_records(path, thread_id, turn_ids):
         raise ValueError("thread log changed while reading")
     if not has_meta or set(totals) != set(turn_ids) or not response_ids:
         raise ValueError("thread log does not prove usage for all turns")
+    if sdk_usage is not None and (sdk_usage.get("last") != sdk_last or sdk_usage.get("total") != sdk_total):
+        raise ValueError("SDK token breakdown differs from the saved responses")
     return totals, response_ids
 
 

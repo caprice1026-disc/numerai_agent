@@ -63,6 +63,17 @@ def register(ledger, selection, confirmation, context, model_holdout_sha256):
                            model_holdout_sha256, methods, conditions, BUDGET)
 
 
+def _verify_preflight(codex, thread, context):
+    loaded = thread.read().thread
+    observed = {"model": loaded.model, "provider": loaded.model_provider, "cli_version": loaded.cli_version,
+                "effort": loaded.reasoning_effort.value if loaded.reasoning_effort is not None else None}
+    server = codex.metadata.serverInfo
+    reported_version = (server.version or "").split(maxsplit=1) if server is not None else []
+    if loaded.id != thread.id or observed != context or reported_version[:1] != [context["cli_version"]]:
+        raise ValueError("preflight model context differs from registration")
+    return observed
+
+
 def _observe(entry, case, answer_key, context, workspace, output, report, limit, timeout):
     workspace.mkdir()
     budget_config = (f'features.rollout_budget={{enabled=true,limit_tokens={limit},'
@@ -72,19 +83,28 @@ def _observe(entry, case, answer_key, context, workspace, output, report, limit,
     request = f"{INSTRUCTIONS}\n{METHODS[entry['method']]}\nCase data:\n{_json(case['input'])}"
     with Codex(config) as codex:
         _verify_native_budget(codex, workspace, limit)
-        thread = codex.thread_start(cwd=str(workspace), sandbox=Sandbox.read_only, approval_mode=ApprovalMode.deny_all)
+        thread = codex.thread_start(cwd=str(workspace), sandbox=Sandbox.read_only, approval_mode=ApprovalMode.deny_all,
+                                    model=context["model"], model_provider=context["provider"],
+                                    config={"model_reasoning_effort": context["effort"]})
+        entry["thread_id"] = thread.id
+        entry["configured_context"] = _verify_preflight(codex, thread, context)
         verify_mcp_scope(codex, thread)
-        entry.update(status="running", thread_id=thread.id, request_sha256=_digest({"prompt": request, "schema": SCHEMA}))
+        entry.update(status="running", request_sha256=_digest({"prompt": request, "schema": SCHEMA}))
         _write(output, report)
         result = run_turn(thread, request, timeout_seconds=timeout, output_schema=SCHEMA)
+        sdk_usage = result.usage.model_dump(mode="json") if result.usage is not None else None
+        entry["sdk_usage"] = sdk_usage
+        _write(output, report)
         answer = _response(result, SCHEMA)
         identity = verify_thread_identity(codex, thread.id, None, None)
         sessions = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "sessions"
         usage = collect_tree(codex, [thread.id], sessions, max_threads=1)
         entry.update(answer=answer, identity=identity, usage=usage)
         _write(output, report)
+        if sdk_usage is None:
+            raise ValueError("SDK token usage notification is missing")
         log = _log_path(thread.id)
-        log_hash = _verify_log(log, thread.id, request, answer, usage)
+        log_hash = _verify_log(log, thread.id, request, answer, usage, sdk_usage=sdk_usage)
         observed = read_context(log, thread.id)
         entry["context"] = observed
         if observed != {**context, "log_sha256": log_hash}:

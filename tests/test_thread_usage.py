@@ -22,6 +22,23 @@ def write_log(root, thread, rows):
 
 
 class UsageTests(unittest.TestCase):
+    def test_checks_sdk_usage_breakdown_last_and_total_against_responses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = record("root", "turn", "one", 10, 10)
+            second = record("root", "turn", "two", 15, 25)
+            first["payload"]["usage"].update(cache_write_input_tokens=2, reasoning_output_tokens=1)
+            second["payload"]["usage"].update(cache_write_input_tokens=3, cached_input_tokens=7)
+            last = second["payload"]["usage"].copy()
+            total = dict(last, input_tokens=23, output_tokens=2, reasoning_output_tokens=1,
+                         cache_write_input_tokens=5, total_tokens=25)
+            path = write_log(Path(directory), "root", [first, second])
+            self.assertEqual(_read_records(path, "root", ["turn"], sdk_usage={"last": last, "total": total}),
+                             ({"turn": 25}, {"one", "two"}))
+            for snapshot in ({"total": total}, {"last": last, "total": dict(total, cached_input_tokens=6)},
+                             {"last": dict(last, cache_write_input_tokens=0), "total": total}):
+                with self.subTest(snapshot=snapshot), self.assertRaisesRegex(ValueError, "breakdown differs"):
+                    _read_records(path, "root", ["turn"], sdk_usage=snapshot)
+
     def test_checks_thread_identity_cumulative_and_duplicates(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

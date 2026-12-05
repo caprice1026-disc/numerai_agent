@@ -103,7 +103,7 @@ def _log_path(thread_id):
     return path
 
 
-def _verify_log(path, thread_id, prompt, response, usage):
+def _verify_log(path, thread_id, prompt, response, usage, *, sdk_usage=None):
     before = path.stat()
     raw = path.read_bytes()
     events = [json.loads(line) for line in raw.splitlines()]
@@ -125,7 +125,7 @@ def _verify_log(path, thread_id, prompt, response, usage):
     turns = threads[0].get("turn_tokens")
     if not isinstance(turns, dict) or len(turns) != 1 or completed[0].get("turn_id") not in turns:
         raise ValueError("review usage does not match completed turn")
-    observed, response_ids = _read_records(path, thread_id, set(turns))
+    observed, response_ids = _read_records(path, thread_id, set(turns), sdk_usage=sdk_usage)
     response_hash = _digest(json.dumps(sorted(response_ids), separators=(",", ":")).encode())
     if (observed != turns or usage.get("total_tokens") != sum(turns.values())
             or threads[0].get("total_tokens") != sum(turns.values())

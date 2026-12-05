@@ -1,5 +1,6 @@
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -68,3 +69,45 @@ class SelectionRunTests(unittest.TestCase):
         self.assertEqual(report["status"], "incomplete")
         self.assertEqual([entry["status"] for entry in report["observations"]], ["failed", "pending", "pending", "pending"])
         self.assertIsNone(report["observations"][0]["usage"])
+
+    def test_effective_thread_configuration_is_checked_before_sending_case(self):
+        entry = {"method": "control"}
+        context = self.context
+        case = self.selection["cases"][0]
+        key = self.selection["answers"][case["id"]]
+        with (patch.object(selection_run, "Codex") as client, patch.object(selection_run, "_verify_native_budget"),
+              patch.object(selection_run, "run_turn") as turn):
+            codex = client.return_value.__enter__.return_value
+            codex.metadata = SimpleNamespace(serverInfo=SimpleNamespace(version=context["cli_version"]))
+            thread = codex.thread_start.return_value
+            thread.id = "synthetic-thread"
+            thread.read.return_value.thread = SimpleNamespace(
+                id=thread.id, model=context["model"], model_provider=context["provider"], turns=[],
+                cli_version=context["cli_version"], reasoning_effort=SimpleNamespace(value="high"))
+            with self.assertRaisesRegex(ValueError, "preflight model context"):
+                selection_run._observe(entry, case, key, context, self.root / "workspace", self.root / "report.json",
+                                       {}, selection_run.NATIVE_LIMIT, selection_run.TURN_SECONDS)
+            turn.assert_not_called()
+            options = codex.thread_start.call_args.kwargs
+            self.assertEqual((options["model"], options["model_provider"], options["config"]),
+                             (context["model"], context["provider"], {"model_reasoning_effort": context["effort"]}))
+            self.assertNotIn("request_sha256", entry)
+
+    def test_missing_notification_keeps_log_usage_without_validating_observation(self):
+        entry = {"method": "control"}
+        case = self.selection["cases"][0]
+        key = self.selection["answers"][case["id"]]
+        usage = {"total_tokens": 100}
+        with (patch.object(selection_run, "Codex") as client, patch.object(selection_run, "_verify_native_budget"),
+              patch.object(selection_run, "_verify_preflight", return_value=self.context),
+              patch.object(selection_run, "verify_mcp_scope"), patch.object(selection_run, "verify_thread_identity"),
+              patch.object(selection_run, "run_turn", return_value=SimpleNamespace(usage=None)),
+              patch.object(selection_run, "_response", return_value={"choice": "A"}),
+              patch.object(selection_run, "collect_tree", return_value=usage)):
+            client.return_value.__enter__.return_value.thread_start.return_value.id = "synthetic-thread"
+            with self.assertRaisesRegex(ValueError, "notification is missing"):
+                selection_run._observe(entry, case, key, self.context, self.root / "workspace", self.root / "report.json",
+                                       {}, selection_run.NATIVE_LIMIT, selection_run.TURN_SECONDS)
+        self.assertEqual(entry["usage"], usage)
+        self.assertIsNone(entry["sdk_usage"])
+        self.assertNotIn("success", entry)
