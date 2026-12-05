@@ -11,7 +11,9 @@
 | Q03 | Codex認証・利用枠 | ローカルのSDK疎通と独立セッションを試験済み | 運用時の利用枠と実行環境を確定。秘密はGit外 | Phase 1 |
 | Q04 | Reviewerの独立性 | 限定資料を使う独立sessionと、署名で照会・候補・固定評価条件を照合する経路がある | 本番の評価者、専用設定、資料snapshot、閲覧範囲を確認 | Phase 1/6 |
 | Q05 | runtimeイベント名 | 公式文書と調査環境schemaに名称差がある | 採用版の実イベントをfixture化し、未知のeventでも監査を失わない | Phase 1 |
-| Q06 | 研究環境のネットワーク境界 | 公開targetの再取得は封印を破る | retrieval broker / 事前資料とデータ取得の認可を分離する | Phase 2の研究用データ提供前に開始、Phase 5開始前に確認、Phase 6で本格受入 |
+| Q06 | 研究環境と保護評価の境界 | 公開targetの再取得は封印を破る。評価側から研究側へは候補と合否のファイルを渡す | retrieval brokerまたは事前資料を使ってデータ取得の認可を分け、実際の Research・Builder のネットワーク、ファイル、ログ、共有cacheを点検する | Phase 2の研究用データ提供前に開始、Phase 5開始前に確認、Phase 6で本格受入 |
+
+合否の返却手順で使う候補実行用 Docker runner の合成試験と、本番の研究セッションの境界確認は、それぞれ進捗を記録する。[合否の返却手順](../.agent/holdout-research-feedback.md)
 
 ## データ・評価
 

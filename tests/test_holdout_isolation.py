@@ -21,6 +21,7 @@ from evaluation.scorer import score
 from evaluation.candidate import CandidateFiles
 from evaluation.deployment_handoff import build_handoff
 from evaluation.holdout import HoldoutLedger, policy_hash
+from evaluation.holdout_feedback import authorize_feedback
 from evaluation.holdout_replay import verify_metrics
 from evaluation.holdout_review import NAMESPACE, review_payload, verify_review
 from evaluation import isolated_holdout
@@ -35,6 +36,33 @@ from orchestrator.real_candidate_package_probe import ROOT, TRAINING_IMAGE, WORK
 from registry.store import Registry
 
 
+RESEARCH_FEEDBACK_WORKER = """
+import json
+import os
+from pathlib import Path
+import socket
+
+source = Path('/input')
+assert {entry.name for entry in source.iterdir()} == {'feedback.json', 'research-public.txt'}
+assert (source / 'research-public.txt').read_bytes() == b'synthetic public research input'
+assert not os.access(source, os.W_OK)
+assert (os.geteuid(), os.getegid()) == (65534, 65534)
+assert {name for _, name in socket.if_nameindex()} == {'lo'}
+assert not Path('/var/run/docker.sock').exists()
+assert {'OPENAI_API_KEY', 'NUMERAI_META_OPENAI_API_KEY', 'NUMERAI_MCP_AUTH',
+        'NUMERAI_FEEDBACK_TEST_HOST_SECRET'}.isdisjoint(os.environ)
+for name in ('labels-canary.txt', 'cache-canary.txt'):
+    try:
+        with Path('/evaluator', name).open('rb'):
+            raise AssertionError('private evaluator canary is readable')
+    except (FileNotFoundError, PermissionError):
+        pass
+notice = (source / 'feedback.json').read_bytes()
+assert set(json.loads(notice)) == {'version', 'candidate_id', 'decision'}
+Path('/output/feedback.json').write_bytes(notice)
+"""
+
+
 def sign_statement(key, message, *, namespace=NAMESPACE):
     result = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", namespace],
                             input=message, capture_output=True, check=True, timeout=10)
@@ -45,6 +73,12 @@ def make_signing_key(path):
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(path)], check=True,
                    capture_output=True, timeout=10)
     return " ".join(path.with_suffix(".pub").read_text(encoding="ascii").split()[:2])
+
+
+def export_feedback(database, query, candidate_id, destination):
+    command = [sys.executable, "-X", "utf8", "-B", "-m", "evaluation.holdout_feedback",
+               str(database), query, candidate_id, str(destination)]
+    return subprocess.run(command, capture_output=True, text=True, timeout=30)
 
 
 @unittest.skipUnless(os.environ.get("NUMERAI_TEST_HOSTED") == "1", "Docker integration is opt-in")
@@ -115,6 +149,13 @@ class HoldoutIsolationTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ssh-keygen"), "local OpenSSH is needed to verify the holdout review")
     def test_isolated_scoring_is_bound_to_ledger_and_frozen_inputs(self):
+        self.exercise_isolated_scoring(min_dates=1, expected_decision="pass")
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "local OpenSSH is needed to verify the holdout review")
+    def test_signed_failure_feedback_cannot_be_reissued_after_exposure(self):
+        self.exercise_isolated_scoring(min_dates=3, expected_decision="fail")
+
+    def exercise_isolated_scoring(self, *, min_dates, expected_decision):
         image = os.environ.get("NUMERAI_TOY_IMAGE", "numerai-toy-runner:local")
         image_id = subprocess.check_output(["docker", "image", "inspect", image, "--format", "{{.Id}}"], text=True).strip()
         x = pd.DataFrame({"feature_a": np.arange(80), "feature_b": np.arange(80)[::-1]})
@@ -153,7 +194,7 @@ class HoldoutIsolationTests(unittest.TestCase):
                 registry.register_artifact("baseline", "synthetic", "baseline_model", model, "research")
                 keys = [["2026-01-01", value] for value in sorted(data["numerai_ticker"])]
                 coverage = hashlib.sha256(json.dumps(keys, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-                policy = {"min_dates": 1, "min_mean_difference": 0.01, "min_yearly_difference": -0.1,
+                policy = {"min_dates": min_dates, "min_mean_difference": 0.01, "min_yearly_difference": -0.1,
                           "scorer_version": "synthetic-v1", "numerai_tools_version": version("numerai-tools")}
                 cohort = {"start": "2026-01-01", "end": "2026-01-01", "label_start": "2026-01-02",
                           "label_end": "2026-04-01", "target": "target_jupiter_60", "dataset_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest(),
@@ -212,13 +253,16 @@ class HoldoutIsolationTests(unittest.TestCase):
                 self.assertFalse(inference.exists())
 
                 self.assert_wrong_prediction_keys_stop_scoring(registry, query, policy, evidence, signature, root)
-                self.assert_targets_read_after_checkpoint(scoring, query, policy, evidence, signature, inference)
+                self.assert_targets_read_after_checkpoint(scoring, query, policy, evidence, signature, inference, expected_decision)
                 approved = registry.connection.execute(approval_sql, (query,)).fetchone()
                 self.assertIsNotNone(approved)
                 if early_approval is not None:
                     self.assertEqual(approved, early_approval)
                 self.assertEqual(holdout.get_protected_receipt(query)["review"], review)
                 scoring.verify(query, candidate_id)
+                if expected_decision == "fail":
+                    self.assert_failure_feedback_after_exposure(holdout, root, query, candidate_id, cohort)
+                    return
                 with patch.object(scoring, "_inputs", side_effect=AssertionError("unexpected protected input read")):
                     registry.connection.execute("SAVEPOINT missing_approval")
                     try:
@@ -260,6 +304,8 @@ class HoldoutIsolationTests(unittest.TestCase):
                     scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature)
                 predictions.write_bytes(original_predictions)
                 self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature), "pass")
+                payload = self.assert_authorized_feedback(scoring, query, candidate_id, predictions)
+                self.assert_research_feedback_boundary(registry, root / "publication", image_id, query, candidate_id, payload)
                 package_sha256 = self.bind_fixture_package(registry, candidate_id, root / "package-probe")
                 deployment = self.assert_review_gates_deployment(registry, candidate_id, query, package_sha256,
                                                                   review_options, key)
@@ -281,6 +327,103 @@ class HoldoutIsolationTests(unittest.TestCase):
                     except ValueError:
                         pass
                 registry.close()
+
+    def assert_failure_feedback_after_exposure(self, holdout, root, query, candidate_id, cohort):
+        database, exported = root / "registry.sqlite", root / "feedback.json"
+        expected = (json.dumps({"version": 1, "candidate_id": candidate_id, "decision": "fail"},
+                               sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        result = export_feedback(database, query, candidate_id, exported)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(exported.read_bytes(), expected)
+        records = "SELECT query_id, receipt_sha256, feedback_sha256, authorized_at FROM holdout_feedback_releases"
+        release, = holdout.connection.execute(records).fetchall()
+        self.assertEqual((release[0], release[2]), (query, hashlib.sha256(expected).hexdigest()))
+
+        interval = {field: cohort[field] for field in ("start", "end", "label_start", "label_end", "target")}
+        holdout.record_exposure("feedback-late-exposure", {**interval, "source": "fixture", "evidence_sha256": "e" * 64})
+        retry = root / "retry-feedback.json"
+        result = export_feedback(database, query, candidate_id, retry)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", "holdout feedback unavailable\n"))
+        self.assertFalse(retry.exists())
+        self.assertEqual(exported.read_bytes(), expected)
+        self.assertEqual(holdout.connection.execute(records).fetchall(), [release])
+
+    def assert_authorized_feedback(self, scoring, query, candidate_id, predictions):
+        connection = scoring.connection
+        receipt = HoldoutLedger(scoring.registry).get_protected_receipt(query)
+        with patch("evaluation.holdout_replay._replay_metrics", return_value=dict(receipt["metrics"], mean_difference=0.0)) as replay:
+            with self.assertRaisesRegex(ValueError, "metrics differ"):
+                authorize_feedback(scoring, query, candidate_id)
+        replay.assert_called_once()
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE name='holdout_feedback_releases'").fetchone():
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM holdout_feedback_releases").fetchone(), (0,))
+
+        expected = {"version": 1, "candidate_id": candidate_id, "decision": "pass"}
+        payload = authorize_feedback(scoring, query, candidate_id)
+        self.assertEqual(payload, (json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"))
+        self.assertEqual(json.loads(payload), expected)
+        sql = "SELECT query_id, receipt_sha256, feedback_sha256, authorized_at FROM holdout_feedback_releases"
+        release, = connection.execute(sql).fetchall()
+        receipt_sha256, = connection.execute("SELECT sha256 FROM holdout_receipts WHERE query_id=?", (query,)).fetchone()
+        self.assertEqual(release[:3], (query, receipt_sha256, hashlib.sha256(payload).hexdigest()))
+        self.assertTrue(release[3])
+        self.assertEqual(authorize_feedback(scoring, query, candidate_id), payload)
+
+        wrong_candidate = hashlib.sha256(b"unrelated candidate").hexdigest()
+        with self.assertRaisesRegex(ValueError, "candidate|query|proof"):
+            authorize_feedback(scoring, query, wrong_candidate)
+        connection.execute("UPDATE holdout_queries SET decision='fail' WHERE query_id=?", (query,))
+        try:
+            with self.assertRaisesRegex(ValueError, "decision|proof|receipt"):
+                authorize_feedback(scoring, query, candidate_id)
+        finally:
+            connection.execute("UPDATE holdout_queries SET decision='pass' WHERE query_id=?", (query,))
+        original = predictions.read_bytes()
+        try:
+            predictions.write_bytes(b"changed synthetic predictions")
+            with self.assertRaisesRegex(ValueError, "predictions|artifact"):
+                authorize_feedback(scoring, query, candidate_id)
+        finally:
+            predictions.write_bytes(original)
+        self.assertEqual(connection.execute(sql).fetchall(), [release])
+        return payload
+
+    def assert_research_feedback_boundary(self, registry, root, image_id, query, candidate_id, payload):
+        inputs, outputs, evaluator = (root / name for name in ("input", "output", "evaluator"))
+        for directory in (inputs, outputs, evaluator):
+            directory.mkdir(parents=True)
+        (evaluator / "labels-canary.txt").write_bytes(b"synthetic private labels")
+        (evaluator / "cache-canary.txt").write_bytes(b"synthetic private cache")
+        exported = inputs / "feedback.json"
+        result = export_feedback(root.parent / "registry.sqlite", query, candidate_id, exported)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(exported.read_bytes(), payload)
+        (inputs / "research-public.txt").write_bytes(b"synthetic public research input")
+        if os.name != "nt":
+            outputs.chmod(0o777)
+        attempt = "research-feedback-worker"
+        job = "numerai-research-feedback-" + hashlib.sha256(str(root).encode()).hexdigest()[:20]
+        registry.reserve_attempt(attempt, attempt, "synthetic", "research-feedback", job)
+        try:
+            with patch.dict(os.environ, NUMERAI_FEEDBACK_TEST_HOST_SECRET="synthetic host marker"):
+                result = execute(registry, attempt, image_id, inputs, outputs,
+                                 ["python", "-I", "-B", "-c", RESEARCH_FEEDBACK_WORKER],
+                                 1, 1024, 120, trusted_image_ids=[image_id])
+            if result["exit_code"] != 0:
+                logs = subprocess.run(["docker", "logs", job], capture_output=True, text=True, check=False, timeout=15)
+                self.fail(f"research feedback worker failed: {logs.stderr}")
+            self.assertFalse(result["timed_out"])
+            info, = json.loads(subprocess.check_output(["docker", "container", "inspect", job], text=True, timeout=15))
+            self.assertEqual(info["Image"], image_id)
+            self.assertEqual(info["HostConfig"]["NetworkMode"], "none")
+            self.assertTrue(info["HostConfig"]["ReadonlyRootfs"])
+            self.assertEqual(sorted((mount["Type"], mount["Destination"], mount["RW"]) for mount in info["Mounts"]),
+                             [("bind", "/input", False), ("bind", "/output", True)])
+            self.assertEqual({item.name for item in outputs.iterdir()}, {"feedback.json"})
+            self.assertEqual((outputs / "feedback.json").read_bytes(), payload)
+        finally:
+            subprocess.run(["docker", "rm", "-f", job], capture_output=True, check=False, timeout=15)
 
     def assert_wrong_prediction_keys_stop_scoring(self, registry, query, policy, evidence, signature, root):
         def wrong_inference(source, attempt_id, image_id, inputs, outputs, *_args, **_kwargs):
@@ -308,7 +451,7 @@ class HoldoutIsolationTests(unittest.TestCase):
             self.assertIsNone(branch.connection.execute(
                 "SELECT 1 FROM holdout_receipts WHERE query_id=?", (query,)).fetchone())
 
-    def assert_targets_read_after_checkpoint(self, scoring, query, policy, evidence, signature, inference):
+    def assert_targets_read_after_checkpoint(self, scoring, query, policy, evidence, signature, inference, expected_decision):
         read_inputs = scoring._inputs
         load_features = isolated_holdout.load_features
         load_targets = isolated_holdout.load_targets
@@ -346,7 +489,8 @@ class HoldoutIsolationTests(unittest.TestCase):
               patch.object(isolated_holdout.holdout_inference, "run", wraps=run) as runner,
               patch.object(isolated_holdout, "verify_predictions", side_effect=verify_before_targets),
               patch.object(isolated_holdout, "load_targets", side_effect=read_targets_after_commit) as target_reader):
-            self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature), "pass")
+            self.assertEqual(scoring.score_and_finish_isolated(query, policy, evidence, inference, signature=signature),
+                             expected_decision)
         feature_reader.assert_called_once()
         runner.assert_called_once()
         self.assertEqual(runner.call_args.args[5].columns.tolist(), expected)

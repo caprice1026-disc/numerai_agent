@@ -13,6 +13,7 @@
 - [x] (2026-12-05) 記録された露出履歴のsnapshotと重複を照合し、後から判明した露出でcohortを無効化する処理を追加した。
 - [x] (2026-12-05) 固定policy・reviewの自己申告・coverageと正式metricsの機械判定を実装した。
 - [x] (2026-12-05) 合成候補の実artifact照合、feature-only Docker推論、固定scorer、照会台帳を接続した。詳細は `.agent/holdout-inference-isolation.md`。
+- [x] (2026-12-05) 完了した照会を評価側で再検証し、研究側へ渡す合否の範囲と台帳記録を固定した。[合否の返却手順](holdout-research-feedback.md)
 - [ ] 実データの時点整合性と実アクセス境界、昇格に使える独立Reviewerの証拠を検証する。提出準備は、隔離採点と署名済みレビューの照合を必要とする。
 
 ## 発見
@@ -83,7 +84,7 @@
 
 通常テスト236件中207件が成功し、29件をスキップした。Docker 隔離テスト2件が別途成功した。ラベル列付きの入力は推論の開始前に拒否され、余分な DataFrame の属性は推論コンテナへ送られなかった。予測の銘柄が一致しない試行ではラベル列を読み込まず、チェックポイントと採点記録は作成されなかった。ラウンド1413の7,026銘柄の比較予測は、元のレシートと採点コード・依存版で再照合した。
 
-判定に使った詳細receiptはqueryの状態変更と同じtransactionでDBに保存し、hashを照合して取得できる。現段階では研究側と同じDBを使うため、OS隔離なしに実Holdoutの詳細を入れない。
+判定に使った詳細receiptはqueryの状態変更と同じtransactionでDBに保存し、hashを照合して取得できる。合否の返却では、評価側の台帳に許可を記録して、研究側には候補IDと合否のファイルを渡す。実Holdoutの詳細を扱う前に、本番の両実行環境が評価台帳や保護ファイルを共有していないことを確認する。[合否の返却手順](holdout-research-feedback.md)
 
 合成モデルを公式Numerai runtimeと隔離runnerで実行し、正解を含まない入力から得た予測をhost側の固定scorerで合成targetと照合し、合成policyと模擬reviewによるgateまで結合試験した。候補のcomponent hashとreview receiptは試験用であり、実artifactの同一性やreview主体を検証したものではない。
 
