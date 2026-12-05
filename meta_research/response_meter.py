@@ -11,6 +11,7 @@ from threading import Thread
 import time
 import uuid
 
+from meta_research.provider_transport import ProviderHttpLedger, TransportRefused, valid_provider_request_id
 from orchestrator.budget import Budget
 from registry.store import Registry, _json
 
@@ -164,35 +165,59 @@ def _terminal_usage(data, model, *, bind_answer=False):
 class OpenAIResponses:
     """固定した公式HTTPSエンドポイントへ1回ずつ送信する。"""
 
-    def __init__(self, api_key):
+    def __init__(self, api_key, *, path, study_arm, request_budget):
         if not api_key:
             raise ValueError("a dedicated OpenAI API key is required")
         self.api_key = api_key
+        self.transport = ProviderHttpLedger(path, study_arm, request_budget)
 
-    def _post(self, path, body, *, accepts, limit, request_id):
+    def _post(self, path, body, *, operation, accepts, limit, slot_id):
+        payload = _json(body).encode("utf-8")
+        input_payload = _json({key: value for key, value in body.items() if key in INPUT_KEYS | {"truncation"}}).encode("utf-8")
+        try:
+            request_id = self.transport.start(slot_id, operation, hashlib.sha256(payload).hexdigest(),
+                                              hashlib.sha256(input_payload).hexdigest())
+        except TransportRefused as exc:
+            raise BudgetRefused(str(exc)) from exc
         headers = {"Authorization": "Bearer " + self.api_key, "Content-Type": "application/json",
                    "Accept": accepts, "X-Client-Request-Id": request_id}
-        with closing(HTTPSConnection("api.openai.com", timeout=30)) as connection:
-            connection.request("POST", path, body=_json(body).encode("utf-8"), headers=headers)
-            with connection.getresponse() as response:
-                if response.status != 200 or response.getheader("Content-Type", "").split(";")[0] != accepts:
-                    raise OSError("provider did not return an accepted response")
-                data = response.read(limit + 1)
-                if len(data) > limit:
-                    raise OSError("provider response exceeds its transport limit")
-                return data
+        state, status, provider_id, response_sha256 = "unknown", None, None, None
+        try:
+            with closing(HTTPSConnection("api.openai.com", timeout=30)) as connection:
+                connection.request("POST", path, body=payload, headers=headers)
+                with connection.getresponse() as response:
+                    status = response.status
+                    supplied_id = response.getheader("x-request-id")
+                    if valid_provider_request_id(supplied_id):
+                        provider_id = supplied_id
+                    content_type = response.getheader("Content-Type", "").split(";")[0]
+                    if status != 200 or content_type != accepts or provider_id is None:
+                        state = "rejected"
+                        raise OSError("provider did not return an accepted response")
+                    data = response.read(limit + 1)
+                    if len(data) > limit:
+                        raise OSError("provider response exceeds its transport limit")
+                    length = response.getheader("Content-Length")
+                    if length is not None and (not length.isascii() or not length.isdecimal() or int(length) != len(data)):
+                        raise OSError("provider response length does not match its header")
+            response_sha256 = hashlib.sha256(data).hexdigest()
+            state = "received"
+            return data
+        finally:
+            self.transport.finish(slot_id, operation, state=state, http_status=status,
+                                  provider_request_id=provider_id, response_sha256=response_sha256)
 
     def count(self, body, request_id):
-        data = self._post("/v1/responses/input_tokens", body, accepts="application/json", limit=8192,
-                          request_id="count-" + request_id)
+        data = self._post("/v1/responses/input_tokens", body, operation="count", accepts="application/json", limit=8192,
+                          slot_id=request_id)
         result = json.loads(data)
         if result.get("object") != "response.input_tokens":
             raise ValueError("provider response is not an input token count")
         return result["input_tokens"]
 
     def generate(self, body, request_id):
-        return self._post("/v1/responses", body, accepts="text/event-stream", limit=MAX_RESPONSE_BYTES,
-                          request_id=request_id)
+        return self._post("/v1/responses", body, operation="generate", accepts="text/event-stream",
+                          limit=MAX_RESPONSE_BYTES, slot_id=request_id)
 
 
 class ResponseMeter:

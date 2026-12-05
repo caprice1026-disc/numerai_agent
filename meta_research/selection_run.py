@@ -85,7 +85,8 @@ def _bindings(context):
     root = Path(__file__).resolve().parents[1]
     files = (
         "meta_research/selection_run.py", "meta_research/selection_context.py", "meta_research/response_meter.py",
-        "meta_research/suite_ledger.py", "orchestrator/session_log.py", "orchestrator/worker_deadline.py")
+        "meta_research/provider_transport.py", "meta_research/suite_ledger.py", "orchestrator/session_log.py",
+        "orchestrator/worker_deadline.py")
     if context.get("isolation_image"):
         files = (*files, *SOURCES)
     implementation = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}
@@ -264,15 +265,16 @@ def _worker(request_file, *, fixture_upstream=None):
             if job["capture"]:
                 _isolated_worker(entry, job, GenerationSlot("capture", prompt, SCHEMA, deadline), None)
                 return
+            path, arm = metering["path"], metering["arm"]
             backend = context["meter_backend"]
+            meter = _response_meter(path, arm, context)
             if backend == "fixture" and fixture_upstream is not None:
-                upstream = fixture_upstream
+                meter.upstream = fixture_upstream
             elif backend == "openai" and fixture_upstream is None:
-                upstream = OpenAIResponses(os.environ.get("NUMERAI_META_OPENAI_API_KEY"))
+                meter.upstream = OpenAIResponses(os.environ.get("NUMERAI_META_OPENAI_API_KEY"), path=path, study_arm=arm,
+                                                 request_budget=BUDGET["max_trials"])
             else:
                 raise ValueError("meter backend differs from registration")
-            path, arm = metering["path"], metering["arm"]
-            meter = _response_meter(path, arm, context, upstream)
             slot = GenerationSlot(metering["slot"], prompt, SCHEMA, deadline,
                                   template_sha256=context.get("wire_template_sha256"))
             if job["container_id"] is not None:

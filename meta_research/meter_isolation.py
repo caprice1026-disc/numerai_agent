@@ -37,7 +37,7 @@ ISOLATED_WORKSPACE = "/tmp/numerai-sdk-proof"
 ISOLATED_CONFIG = RESTRICTED_CONFIG + ("features.shell_tool=false", "features.skill_search=false",
                                       "features.memories=false", "features.hooks=false", "project_doc_max_bytes=0")
 SOURCES = ("meta_research/meter_isolation.py", "meta_research/response_meter.py", "orchestrator/container_runner.py",
-           "meta_research/selection_context.py", "orchestrator/budget.py", "orchestrator/sdk_probe.py",
+           "meta_research/provider_transport.py", "meta_research/selection_context.py", "orchestrator/budget.py", "orchestrator/sdk_probe.py",
            "orchestrator/session_log.py", "orchestrator/thread_usage.py", "registry/store.py")
 
 

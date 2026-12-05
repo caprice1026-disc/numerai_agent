@@ -1,9 +1,11 @@
 from contextlib import closing, redirect_stderr
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,37 +20,86 @@ from meta_research.selection_audit import audit_selection
 from meta_research.suite_ledger import SuiteLedger, _cases, _digest, _exposure_keys
 from registry.store import _json
 from test_meta_metered_selection import fixture_path
-from test_meta_response_meter import FixtureProvider, MODEL, response
+from test_meta_response_meter import MODEL, response
 
 
 SENTINEL = "fixture-preflight-only"
 
 
-class ConfirmationProvider(FixtureProvider):
-    def __init__(self, api_key):
-        if api_key != SENTINEL:
-            raise ValueError("confirmation test requires the dummy preflight key")
-        super().__init__()
+def fixture_answer(body):
+    prompt, = [part["text"] for item in body["input"] if item["role"] == "user" for part in item["content"]
+               if part.get("text", "").startswith(selection.INSTRUCTIONS)]
+    header, case_json = prompt.split("\nCase data:\n", 1)
+    method = header.removeprefix(selection.INSTRUCTIONS + "\n")
+    case = json.loads(case_json)
+    if "question" in case or method == selection.METHODS["candidate"]:
+        return {"choice": "A"}
+    if method == selection.METHODS["control"]:
+        return {"choice": "B"}
+    raise ValueError("unexpected fixture prompt")
 
-    def generate(self, body, request_id):
-        prompt, = [part["text"] for item in body["input"] if item["role"] == "user" for part in item["content"]
-                   if part.get("text", "").startswith(selection.INSTRUCTIONS)]
-        header, case_json = prompt.split("\nCase data:\n", 1)
-        method = header.removeprefix(selection.INSTRUCTIONS + "\n")
-        case = json.loads(case_json)
-        if "question" in case or method == selection.METHODS["candidate"]:
-            choice = "A"
-        elif method == selection.METHODS["control"]:
-            choice = "B"
+
+class ConfirmationHTTPResponse:
+    status = 200
+
+    def __init__(self, data, content_type, request_id):
+        self.data = io.BytesIO(data)
+        self.headers = {"content-type": content_type, "content-length": str(len(data)), "x-request-id": request_id}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def getheader(self, name, default=None):
+        return self.headers.get(name.lower(), default)
+
+    def read(self, limit):
+        if type(limit) is not int or limit <= 0:
+            raise AssertionError("provider response fixture must have a read limit")
+        return self.data.read(limit)
+
+    def close(self):
+        self.data.close()
+
+
+class ConfirmationHTTPSConnection:
+    def __init__(self, host, *, timeout):
+        if host != "api.openai.com" or timeout <= 0:
+            raise AssertionError("unexpected provider connection")
+        self.fixture = None
+
+    def request(self, method, path, body, headers):
+        headers = {name.lower(): value for name, value in headers.items()}
+        if method != "POST" or headers.get("authorization") != "Bearer " + SENTINEL or self.fixture is not None:
+            raise AssertionError("unexpected provider request")
+        request_id = headers["x-client-request-id"]
+        provider_id = "req_" + hashlib.sha256(f"{path}:{request_id}".encode("ascii")).hexdigest()[:32]
+        if path == "/v1/responses/input_tokens":
+            content_type = "application/json"
+            data = _json({"object": "response.input_tokens", "input_tokens": 37}).encode("utf-8")
+        elif path == "/v1/responses":
+            content_type = "text/event-stream"
+            data = response(answer=fixture_answer(json.loads(body)), response_id="resp_" + request_id)
         else:
-            raise ValueError("unexpected fixture prompt")
-        self.output = response(answer={"choice": choice}, response_id="resp_" + request_id)
-        return super().generate(body, request_id)
+            raise AssertionError("unexpected provider endpoint")
+        if headers.get("accept") != content_type:
+            raise AssertionError("unexpected provider response type")
+        self.fixture = ConfirmationHTTPResponse(data, content_type, provider_id)
+
+    def getresponse(self):
+        if self.fixture is None:
+            raise AssertionError("no fixture response was requested")
+        return self.fixture
+
+    def close(self):
+        if self.fixture is not None:
+            self.fixture.close()
 
 
 def confirmation_worker(request_file):
-    with (patch.object(selection, "OpenAIResponses", ConfirmationProvider),
-          patch.object(response_meter, "HTTPSConnection", side_effect=AssertionError("network is forbidden in this test"))):
+    with patch.object(response_meter, "HTTPSConnection", ConfirmationHTTPSConnection):
         selection._worker(request_file)
 
 
@@ -124,8 +175,10 @@ class ConfirmationRunTests(unittest.TestCase):
             self.assertEqual(audited["candidate_gain"], 2)
             self.assertEqual(ledger._seen(), selection_sources)
             selected_args = (suite_path, study, selection_pack, context, selection_root)
+            self.assert_transport_audit(selected_args, selected, audited)
             selected_inputs = {"stage": "selection", **fixture_statements(selected, selection_root)}
             prepared = prepare_evaluation(*selected_args, **selected_inputs)
+            self.assertEqual(prepared["proof"]["scoring_sha256"], _digest(audited))
             self.assertEqual(stage_record(ledger, study, "selection"), (None, None, None))
 
             opens = []
@@ -196,11 +249,13 @@ class ConfirmationRunTests(unittest.TestCase):
         self.assertIs(audited_confirmation["eligible"], False)
         self.assertEqual(audited_confirmation["totals"]["control"]["trials"], 2)
         self.assertEqual(audited_confirmation["totals"]["candidate"]["trials"], 2)
+        self.assertEqual(set(audited_confirmation["provider_http_trace_sha256"]), {"control", "candidate"})
         self.assertEqual(before, (suite_path.read_bytes(), provider_path.read_bytes()))
 
         confirmed_args = (suite_path, study, confirmation_pack, context, confirmation_root)
         confirmed_inputs = {"stage": "confirmation", **fixture_statements(confirmed, confirmation_root)}
         prepared_confirmation = prepare_evaluation(*confirmed_args, **confirmed_inputs)
+        self.assertEqual(prepared_confirmation["proof"]["scoring_sha256"], _digest(audited_confirmation))
         self.assertNotEqual(prepared["message"], prepared_confirmation["message"])
         with closing(SuiteLedger(suite_path)) as ledger:
             self.assert_rejects_signature(ledger, confirmed_args, confirmed_inputs, selection_signature)
@@ -217,6 +272,48 @@ class ConfirmationRunTests(unittest.TestCase):
             for arm in ("control", "candidate"):
                 self.assertEqual(summary[stage][arm], evaluation["comparison"][arm])
         self.assertEqual(suite_path.read_bytes(), before_summary)
+
+    def assert_transport_audit(self, args, report, audited):
+        database = args[-1] / "provider.sqlite"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = [dict(row) for row in connection.execute(
+                "SELECT * FROM provider_http_requests ORDER BY slot_id, operation")]
+        slots = {row["provider_slot"]: row["method"] for row in report["observations"]}
+        self.assertEqual({(row["slot_id"], row["operation"], row["state"], row["http_status"]) for row in rows},
+                         {(slot, operation, "received", 200) for slot in slots for operation in ("count", "generate")})
+        self.assertEqual(len({row["provider_request_id"] for row in rows}), 2 * len(slots))
+        for row in rows:
+            self.assertRegex(row["provider_request_id"], r"^req_[0-9a-f]{32}$")
+        self.assertEqual(audited["provider_http_trace_sha256"], {
+            method: _digest([row for row in rows if slots[row["slot_id"]] == method])
+            for method in ("control", "candidate")
+        })
+
+        slot = report["observations"][0]["provider_slot"]
+        original = database.read_bytes()
+        tampering = (
+            ("missing", "DELETE FROM provider_http_requests WHERE slot_id=? AND operation='count'", (slot,)),
+            ("malformed", "UPDATE provider_http_requests SET provider_request_id = ? WHERE slot_id=? AND operation='count'",
+             ("malformed request ID", slot)),
+            ("extra", "INSERT INTO provider_http_requests "
+             "(slot_id, operation, client_request_id, request_sha256, input_sha256, state, http_status, "
+             "provider_request_id, response_sha256, created_at, ended_at) SELECT ?, operation, ?, request_sha256, "
+             "input_sha256, state, http_status, ?, response_sha256, created_at, ended_at FROM provider_http_requests "
+             "WHERE slot_id=? AND operation='count'", ("f" * 64, "count-" + "f" * 64, "req_" + "f" * 32, slot)),
+        )
+        for name, query, parameters in tampering:
+            with self.subTest(transport_evidence=name):
+                try:
+                    with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+                        self.assertEqual(connection.execute(query, parameters).rowcount, 1)
+                    changed = database.read_bytes()
+                    with self.assertRaises(ValueError):
+                        audit_selection(*args)
+                    self.assertEqual(database.read_bytes(), changed)
+                finally:
+                    database.write_bytes(original)
+        self.assertEqual(audit_selection(*args), audited)
 
     def assert_rejects_wrong_usage(self, ledger, args, inputs, signature):
         usage = json.loads(inputs["usage"].read_bytes())

@@ -51,10 +51,15 @@ def main():
     parser.add_argument("--tokens", type=int, required=True)
     parser.add_argument("--output-limit", type=int, required=True)
     args = parser.parse_args()
-    upstream = OpenAIResponses(os.environ.get("NUMERAI_META_OPENAI_API_KEY"))
+    api_key = os.environ.get("NUMERAI_META_OPENAI_API_KEY")
+    if not api_key:
+        parser.error("NUMERAI_META_OPENAI_API_KEY is required")
     args.directory.mkdir(exist_ok=False)
-    meter = ResponseMeter(args.directory / "ledger.sqlite", "transport-probe", model=args.model,
-                          token_budget=args.tokens, request_budget=1, output_limit=args.output_limit, upstream=upstream)
+    database = args.directory / "ledger.sqlite"
+    arm = "transport-probe"
+    meter = ResponseMeter(database, arm, model=args.model,
+                          token_budget=args.tokens, request_budget=1, output_limit=args.output_limit, upstream=None)
+    meter.upstream = OpenAIResponses(api_key, path=database, study_arm=arm, request_budget=1)
     print(_json(exercise_sdk(args.directory / "sdk", meter)))
 
 

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from meta_research.provider_transport import valid_provider_request_id
 from meta_research.shadow import _hash
 from meta_research.suite_ledger import _digest
 from registry.store import _json
@@ -14,6 +15,8 @@ from registry.store import _json
 _METHODS = ("control", "candidate")
 _USAGE = ("input_tokens", "output_tokens", "total_tokens")
 _RESULT_KEYS = {*_USAGE, "response_id", "status", "input_count", "output_limit", "request_sha256", "answer_sha256"}
+_HTTP_OPERATIONS = ("count", "generate")
+_HTTP_HASHES = ("request_sha256", "input_sha256", "response_sha256")
 
 
 def _records(connection, query):
@@ -116,13 +119,52 @@ def _audit(connection, arms, slots, model, limits, output_limit):
     return summary
 
 
+def _audit_http(connection, slots):
+    expected = {(slot, operation) for slot in slots for operation in _HTTP_OPERATIONS}
+    traces = {}
+    supplier_ids = set()
+    try:
+        records = connection.execute(
+            "SELECT slot_id, operation, client_request_id, request_sha256, input_sha256, state, http_status, "
+            "provider_request_id, response_sha256, created_at, ended_at FROM provider_http_requests"
+        )
+    except sqlite3.OperationalError as exc:
+        raise ValueError("provider HTTP trace is unavailable") from exc
+    for row in records:
+        slot, operation = row["slot_id"], row["operation"]
+        key = (slot, operation)
+        if key not in expected or key in traces:
+            raise ValueError("provider HTTP trace contains an unexpected or repeated request")
+        client_id = f"count-{slot}" if operation == "count" else slot
+        supplier_id = row["provider_request_id"]
+        if (row["client_request_id"] != client_id or row["state"] != "received"
+                or type(row["http_status"]) is not int or row["http_status"] != 200
+                or not valid_provider_request_id(supplier_id) or supplier_id in supplier_ids
+                or not all(_hash(row[field]) for field in _HTTP_HASHES)
+                or any(not isinstance(row[field], str) or not row[field].strip() for field in ("created_at", "ended_at"))):
+            raise ValueError("provider HTTP trace has an invalid request identity, completion, or hash")
+        supplier_ids.add(supplier_id)
+        traces[key] = dict(row)
+    if traces.keys() != expected:
+        raise ValueError("provider HTTP trace is missing a count or generation request")
+
+    by_method = {method: [] for method in _METHODS}
+    for slot, entry in sorted(slots.items()):
+        count, generation = (traces[slot, operation] for operation in _HTTP_OPERATIONS)
+        if (count["request_sha256"] != count["input_sha256"] or count["input_sha256"] != generation["input_sha256"]
+                or generation["request_sha256"] != entry["provider_usage"]["request_sha256"]):
+            raise ValueError("provider HTTP trace does not bind counting and generation to the same input")
+        by_method[entry["method"]].extend((count, generation))
+    return {method: _digest(records) for method, records in by_method.items()}
+
+
 def audit_provider(path, study_id, arms, observations, *, model, token_budget, request_budget, output_limit,
-                   stage="selection"):
+                   stage="selection", backend="fixture"):
     """両手順の全要求を照合し、観測量と予約を差し引いた残枠を返す。
 
     供給元による証明の検証は呼び出し側で行う。
     """
-    if (stage not in ("selection", "confirmation") or not _hash(study_id)
+    if (stage not in ("selection", "confirmation") or backend not in ("fixture", "openai") or not _hash(study_id)
             or arms != {method: f"{study_id}:{stage}:{method}" for method in _METHODS}
             or not isinstance(observations, list) or not isinstance(model, str) or not model.strip()
             or any(type(value) is not int or value <= 0 for value in (token_budget, request_budget, output_limit))
@@ -137,6 +179,10 @@ def audit_provider(path, study_id, arms, observations, *, model, token_budget, r
         with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
             connection.row_factory = sqlite3.Row
             connection.execute("BEGIN")
-            return _audit(connection, arms, slots, model, limits, output_limit)
+            summary = _audit(connection, arms, slots, model, limits, output_limit)
+            if backend == "openai":
+                for method, digest in _audit_http(connection, slots).items():
+                    summary[method]["http_trace_sha256"] = digest
+            return summary
     except (OSError, sqlite3.Error, KeyError, IndexError, TypeError) as exc:
         raise ValueError("provider audit evidence could not be read") from exc

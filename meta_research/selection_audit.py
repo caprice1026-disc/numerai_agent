@@ -166,10 +166,11 @@ def _reconcile(database, study_id, selection, context, directory, *, stage="sele
                                                     allow_recorded=allow_recorded)
         rows, totals, execution_sha256 = _observations(report, context, root, cases, answers, stage)
         arms = {method: f"{study_id}:{stage}:{method}" for method in runner.METHODS}
+        backend = context["meter_backend"]
         provider = audit_provider(root / "provider.sqlite", study_id, arms, rows, model=context["model"],
                                   token_budget=runner.BUDGET["llm_tokens"], request_budget=runner.BUDGET["max_trials"],
-                                  output_limit=runner.METER_OUTPUT_LIMIT, stage=stage)
-        metering = {"backend": context["meter_backend"], "database": "provider.sqlite", "arms": arms,
+                                  output_limit=runner.METER_OUTPUT_LIMIT, stage=stage, backend=backend)
+        metering = {"backend": backend, "database": "provider.sqlite", "arms": arms,
                     "remaining": {method: summary["remaining"] for method, summary in provider.items()}}
         if report["metering"] != metering or any(summary["observed_tokens"] != totals[method]["observed_tokens"]
                                                 or summary["requests"] != totals[method]["trials"]
@@ -179,10 +180,12 @@ def _reconcile(database, study_id, selection, context, directory, *, stage="sele
             totals[method]["remaining_reservable"] = summary["remaining"]
         summary = {"version": 1, "study_id": study_id, "stage": stage, "report_sha256": hashlib.sha256(raw).hexdigest(),
                    "context_sha256": _digest(context), "execution_sha256": execution_sha256,
-                   "recorded_meter_backend": context["meter_backend"], "totals": totals,
+                   "recorded_meter_backend": backend, "totals": totals,
                    "candidate_gain": totals["candidate"]["successes"] - totals["control"]["successes"],
                    "status": "reconciled", "usage_complete": False, "eligible": False,
                    "confirmation_reserved": confirmation_reserved}
+        if backend == "openai":
+            summary["provider_http_trace_sha256"] = {method: arm["http_trace_sha256"] for method, arm in provider.items()}
         return summary, report["reservation"], rows
     except (OSError, sqlite3.Error, KeyError, IndexError, TypeError) as exc:
         raise ValueError("selection audit evidence could not be read") from exc

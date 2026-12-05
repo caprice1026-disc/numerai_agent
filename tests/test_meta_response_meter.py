@@ -1,5 +1,7 @@
 from contextlib import closing
 import hashlib
+from http.client import HTTPResponse
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -230,3 +232,105 @@ class MeterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             exercise_sdk(self.path.parent / "blocked", self.meter)
         self.assertEqual(len(self.provider.sent), 1)
+
+
+class OpenAITransportTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / "provider.sqlite"
+        self.meter = ResponseMeter(self.path, "http-arm", model=MODEL, token_budget=106, request_budget=1,
+                                   output_limit=16, upstream=None)
+        self.meter.upstream = self.open_transport()
+        self.count = b'{"object":"response.input_tokens","input_tokens":37}'
+
+    def open_transport(self, request_budget=1):
+        return response_meter.OpenAIResponses("fixture-secret", path=self.path, study_arm="http-arm",
+                                             request_budget=request_budget)
+
+    def http_response(self, body, content_type, supplier_id, *, length=None, status=200):
+        length = len(body) if length is None else length
+        header_id = "" if supplier_id is None else f"x-request-id: {supplier_id}\r\n"
+        header = (f"HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\n"
+                  f"Content-Length: {length}\r\n{header_id}\r\n").encode("ascii")
+        socket = Mock()
+        socket.makefile.return_value = BytesIO(header + body)
+        result = HTTPResponse(socket)
+        result.begin()
+        return result
+
+    def trace(self):
+        with closing(Registry(self.path)) as registry:
+            return registry.connection.execute(
+                "SELECT operation, state, http_status, provider_request_id, response_sha256 "
+                "FROM provider_http_requests ORDER BY operation"
+            ).fetchall()
+
+    def test_reserves_and_records_count_and_generation_at_the_https_boundary(self):
+        generation = response()
+        connection = Mock()
+        connection.getresponse.side_effect = [
+            self.http_response(self.count, "application/json", "req_count"),
+            self.http_response(generation, "text/event-stream", "req_generation"),
+        ]
+        visited = []
+
+        def inside_request(method, path, *, body, headers):
+            self.assertEqual(method, "POST")
+            request_id = headers["X-Client-Request-Id"]
+            with closing(Registry(self.path)) as registry:
+                row = registry.connection.execute(
+                    "SELECT operation, state, request_sha256, input_sha256 FROM provider_http_requests "
+                    "WHERE client_request_id=?", (request_id,)
+                ).fetchone()
+                self.assertEqual(row[1], "dispatching")
+                self.assertEqual(row[2], hashlib.sha256(body).hexdigest())
+                visited.append((path, request_id, row[3]))
+
+        connection.request.side_effect = inside_request
+        with patch.object(response_meter, "HTTPSConnection", return_value=connection) as factory:
+            self.assertEqual(self.meter.send(REQUEST), generation)
+        self.assertEqual(factory.call_count, 2)
+        factory.assert_called_with("api.openai.com", timeout=30)
+        self.assertEqual([item[0] for item in visited], ["/v1/responses/input_tokens", "/v1/responses"])
+        self.assertEqual(visited[0][1], "count-" + visited[1][1])
+        self.assertEqual(visited[0][2], visited[1][2])
+        self.assertEqual(self.trace(), [
+            ("count", "received", 200, "req_count", hashlib.sha256(self.count).hexdigest()),
+            ("generate", "received", 200, "req_generation", hashlib.sha256(generation).hexdigest()),
+        ])
+        for secret in (b"fixture-secret", b"Return zero."):
+            self.assertNotIn(secret, self.path.read_bytes())
+
+    def test_count_with_no_response_keeps_its_allowance_consumed_after_restart(self):
+        connection = Mock()
+        connection.getresponse.side_effect = TimeoutError("fixture timeout")
+        with patch.object(response_meter, "HTTPSConnection", return_value=connection) as factory:
+            with self.assertRaises(TimeoutError):
+                self.meter.send(REQUEST)
+            self.assertEqual(self.trace(), [("count", "unknown", None, None, None)])
+            self.meter.upstream = self.open_transport()
+            with self.assertRaisesRegex(BudgetRefused, "HTTP request budget"):
+                self.meter.send(REQUEST)
+            self.meter.upstream = self.open_transport(request_budget=2)
+            with self.assertRaisesRegex(ValueError, "budget"):
+                self.meter.send(REQUEST)
+            factory.assert_called_once()
+        with closing(Registry(self.path)) as registry:
+            self.assertEqual(Budget(registry).remaining("http-arm"), {"llm_tokens": 106, "requests": 1})
+
+    def test_truncated_generation_retains_ids_and_generation_reservation(self):
+        connection = Mock()
+        connection.getresponse.side_effect = [
+            self.http_response(self.count, "application/json", "req_count"),
+            self.http_response(b"truncated body", "text/event-stream", "req_generation", length=64),
+        ]
+        with patch.object(response_meter, "HTTPSConnection", return_value=connection) as factory:
+            with self.assertRaisesRegex(OSError, "length does not match"):
+                self.meter.send(REQUEST)
+            with self.assertRaisesRegex(BudgetRefused, "unresolved usage"):
+                self.meter.send(REQUEST)
+            self.assertEqual(factory.call_count, 2)
+        self.assertEqual(self.trace()[-1], ("generate", "unknown", 200, "req_generation", None))
+        with closing(Registry(self.path)) as registry:
+            self.assertEqual(Budget(registry).remaining("http-arm"), {"llm_tokens": 53, "requests": 0})
