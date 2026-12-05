@@ -76,6 +76,25 @@ class IndependentReviewTests(unittest.TestCase):
                     artifacts[name] = name
                 candidate = CandidateFiles(registry).register(artifacts)
                 self.assertEqual(summarize(registry, candidate)["candidate_id"], candidate)
+                real = {"kind": "real-baseline-freeze", "target": "target_jupiter_60", "feature_count": 1,
+                        "private_note": "do-not-send"}
+                registry.connection.execute("UPDATE trials SET definition = ? WHERE trial_id = ?", (json.dumps(real), "trial"))
+                summary = summarize(registry, candidate)
+                self.assertEqual(summary["trial_metadata_status"], "declared, not independently verified")
+                self.assertNotIn("do-not-send", json.dumps(summary))
+                self.assertIn("real baseline", request(summary))
+                self.assertEqual(summary["holdout_independence"], "unknown")
+                real["feature_count"] = 2
+                registry.connection.execute("UPDATE trials SET definition = ? WHERE trial_id = ?", (json.dumps(real), "trial"))
+                with self.assertRaisesRegex(ValueError, "feature count"):
+                    summarize(registry, candidate)
+                real["feature_count"] = 1
+                real["kind"] = "unsupported"
+                registry.connection.execute("UPDATE trials SET definition = ? WHERE trial_id = ?", (json.dumps(real), "trial"))
+                with self.assertRaisesRegex(ValueError, "trial kind"):
+                    summarize(registry, candidate)
+                real["kind"] = "real-baseline-freeze"
+                registry.connection.execute("UPDATE trials SET definition = ? WHERE trial_id = ?", (json.dumps(real), "trial"))
                 (root / "model").write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "component hash mismatch"):
                     summarize(registry, candidate)

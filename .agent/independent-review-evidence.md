@@ -62,3 +62,5 @@ Python、既存の Registry、CandidateFiles、Codex SDK の sandbox と token �
 `orchestrator.candidate_review.run(registry, candidate_id, workspaces)` は合成 trial に属する７成果物を照合し、未実行なら Reviewer を新規作成する。完了済みなら `verify(registry, candidate_id)` と同じ検査を行い、既存の結果を返す。`python -m orchestrator.review_probe runs/<new-name>` は合成データから候補を作る再現用 CLI である。
 
 2026-12-05 更新: 実際の独立 session と再照合を実行し、根拠不足の結果と観測使用量、未完成の保護境界を記録した。
+
+2026-12-05 追記: その後、実 baseline の非保護メタ情報にも限定 review を拡張した。合成候補の既存証拠も再照合できる。実候補の判定と制約は `.agent/real-candidate-review.md` を参照。

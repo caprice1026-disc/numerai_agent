@@ -61,6 +61,8 @@ SDKの各sessionには開発中の `rollout_budget` も補助的に設定する�
 
 その実データ学習済みbaselineは７部品を照合した候補として固定し、同じ依存版のDocker環境でパッケージ化して旧live入力の予測を再現した。候補の固定と再現手順は [.agent/real-candidate-freeze.md](.agent/real-candidate-freeze.md) を参照。これは正式なHoldout評価や将来成績の証明ではない。
 
+固定候補の非保護メタ情報を新規の独立sessionでレビューし、時点整合性・Holdoutの独立性・性能証拠が不足すると判定した。資料と検証範囲は [.agent/real-candidate-review.md](.agent/real-candidate-review.md) を参照。提出ゲートは閉じたままである。
+
 段階8では、合成課題を使って２つの研究手順を独立したCodex sessionで予備比較した。使用量の完全性と未使用の独立suiteは未検証のため、結果を自動採用しない。詳細は [.agent/meta-shadow-probe.md](.agent/meta-shadow-probe.md) を参照。
 
 既存の開発テンプレートの方針も引き継ぐ。複雑な機能や大きなリファクタリングを実装する際は、[PLANS.md](PLANS.md)に従い、日本語のExecPlanを`.agent/`配下へ作る。`docs/implementation-plan.md`は全体の実装順を示す文書であり、個別機能のExecPlanとは分ける。

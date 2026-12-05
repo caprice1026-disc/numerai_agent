@@ -67,3 +67,5 @@
 2026-12-05 検証追記: Docker・公式推論・Windows 分離・実データの試験を含む全 99 テストは `Ran 99 tests in 74.804s`、`OK`。package report のモデル hash、欠損方針、特徴量順序と runtime も、実際の report と改変した入力で検証した。SDK 終了時に未閉鎖ストリームの ResourceWarning が２件出た。未知の wall-clock は確定値に置き換えていない。
 
 2026-12-05 来歴追記: 保存済み job の入力・固定コード・image・出力を照合し、実候補の Registry に package の実体と来歴を結び付けた。詳細は `.agent/isolated-package-binding.md`。未検証 review による提出停止は変わらない。
+
+2026-12-05 レビュー追記: 新規の独立 session が実候補の非保護メタ情報を確認し、時点整合性、Holdout 独立性と性能証拠が不足するため `insufficient` と判定した。詳細は `.agent/real-candidate-review.md`。これは限定的な資料レビューであり、提出停止は維持している。
