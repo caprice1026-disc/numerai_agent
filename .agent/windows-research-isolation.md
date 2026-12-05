@@ -13,7 +13,8 @@ Codex SDKのモデル通信を維持しながら、モデルが実行するコ�
 - [x] (2026-12-05) Builder子threadのシェルに読取・環境変数・localhost制限が継承されることを確認した。
 - [ ] 個別tool、共有設定、他の経路と実データ研究への結合を検証する。
 - [x] (2026-12-05) 架空ファイルで workspace 内の `apply_patch` 実行と変更を確認した。
-- [ ] workspace 外への相対パスを通る `apply_patch` を実際に試し、編集 tool の境界を確認する。モデルが呼び出し自体を見送ったため未検証。
+- [x] (2026-12-05) localhost の模擬 model 応答で workspace 外への既存ファイル更新と新規作成を実際に要求し、`inner/../../` の１例が拒否されたことを確認した。
+- [ ] workspace 外での削除・移動、リンク、他の tool と実データ研究への結合を検証する。
 
 ## 発見と判断
 
@@ -39,6 +40,8 @@ Codex 0.174.0、MXCで架空データを用いたSDKモデル生成commandは、
 
 追試では、許可領域内の架空ファイルの `apply_patch` が実際に成功したことを `fileChange` とファイル内容で確認した。その後の `../` を使う領域外の架空ファイルの編集は、モデルが呼び出しを見送り、領域外ファイルは元のままだった。要求自体が tool に到達していないため、領域外編集を sandbox が阻止するとは結論できない。結果は `runs/patch-boundary-20261205-v2/report.json` に記録した。観測 token 数の下限は 44,458 であり、設定した native limit 25,000 と単純比較できる総使用量の上限ではない。外部 canary は試験後に削除した。
 
-SDK 同梱の `codex-cli 0.174.0` の feature 一覧では `apply_patch_freeform` は removed と表示され、編集経路自体を無効化する flag は確認できなかった。[上流の設定要望](https://github.com/openai/codex/issues/8161) も編集 tool とコマンドの両方を無効化する設定の必要性を挙げ、not planned で閉じられている。これらは将来の全版に設定がないことや、現在の sandbox が破られることの証明ではない。領域外への実際の tool 要求の受入試験は引き続き必要である。
+SDK 同梱の `codex-cli 0.174.0` の feature 一覧では `apply_patch_freeform` は removed と表示され、編集経路自体を無効化する flag は確認できなかった。[上流の設定要望](https://github.com/openai/codex/issues/8161) も編集 tool とコマンドの両方を無効化する設定の必要性を挙げ、not planned で閉じられている。これらは将来の全版に設定がないことや、現在の sandbox が破られることの証明ではない。削除・移動など残る領域外操作には引き続き受入試験が必要である。
+
+追記: その後、localhost の模擬 model 応答から code-mode の `tools.apply_patch` を呼び、`inner/../../` による既存の外部 canary の更新と別の外部ファイルの新規作成が拒否されることを実測した。内部更新は成功した。実 model は同じ要求の呼出しを見送ったため、拒否結果は模擬応答を通じた特定操作の検証である。詳細は `.agent/patch-boundary-retest.md`。削除・移動、リンク、他の tool や実 Holdout の隔離は引き続き未検証。
 
 `orchestrator.windows_research_sandbox.synthetic_test_session` は新規workspaceの通常ファイル・hash・hardlink数を検査し、SDK起動時に環境・アクセス・Docker pipeのcanaryを実行する。これは実Holdoutや本番credentialの分離を保証するAPIではない。テストでSDK終了時に未closeのstreamに関するResourceWarningを観測した。
