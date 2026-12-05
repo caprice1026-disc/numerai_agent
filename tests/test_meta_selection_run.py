@@ -27,7 +27,8 @@ class SelectionRunTests(unittest.TestCase):
         self.ledger = SuiteLedger(self.root / "ledger.sqlite")
         self.addCleanup(self.ledger.close)
         self.selection, self.confirmation = pack("selection"), pack("confirmation")
-        self.context = dict(model="model", effort="low", provider="provider", cli_version="0.174.0")
+        self.context = dict(model="model", effort="low", provider="provider", cli_version="0.174.0",
+                            instruction_sources_sha256="b" * 64, initial_input_sha256="a" * 64)
         self.study = selection_run.register(self.ledger, self.selection, self.confirmation, self.context, "3" * 64)
 
     def test_only_selection_is_passed_and_observations_cannot_complete_it(self):
@@ -54,6 +55,9 @@ class SelectionRunTests(unittest.TestCase):
     def test_changed_context_and_answer_key_are_rejected_before_reservation(self):
         with self.assertRaisesRegex(ValueError, "conditions differ"):
             selection_run.run(self.ledger, self.study, self.selection, dict(self.context, effort="high"), self.root / "ctx")
+        changed = dict(self.context, initial_input_sha256="c" * 64)
+        with self.assertRaisesRegex(ValueError, "conditions differ"):
+            selection_run.run(self.ledger, self.study, self.selection, changed, self.root / "changed-input")
         self.selection["answers"]["selection-1"]["choice"] = "B"
         with self.assertRaisesRegex(ValueError, "frozen rubric"):
             selection_run.run(self.ledger, self.study, self.selection, self.context, self.root / "key")
@@ -79,19 +83,31 @@ class SelectionRunTests(unittest.TestCase):
               patch.object(selection_run, "run_turn") as turn):
             codex = client.return_value.__enter__.return_value
             codex.metadata = SimpleNamespace(serverInfo=SimpleNamespace(version=context["cli_version"]))
-            thread = codex.thread_start.return_value
-            thread.id = "synthetic-thread"
-            thread.read.return_value.thread = SimpleNamespace(
-                id=thread.id, model=context["model"], model_provider=context["provider"], turns=[],
-                cli_version=context["cli_version"], reasoning_effort=SimpleNamespace(value="high"))
+            codex._client.thread_start.return_value = SimpleNamespace(
+                thread=SimpleNamespace(id="synthetic-thread", cli_version=context["cli_version"], turns=[]),
+                model=context["model"], model_provider=context["provider"], reasoning_effort=SimpleNamespace(value="high"))
             with self.assertRaisesRegex(ValueError, "preflight model context"):
                 selection_run._observe(entry, case, key, context, self.root / "workspace", self.root / "report.json",
                                        {}, selection_run.NATIVE_LIMIT, selection_run.TURN_SECONDS)
             turn.assert_not_called()
-            options = codex.thread_start.call_args.kwargs
-            self.assertEqual((options["model"], options["model_provider"], options["config"]),
+            options = codex._client.thread_start.call_args.args[0]
+            self.assertEqual((options.model, options.model_provider, options.config),
                              (context["model"], context["provider"], {"model_reasoning_effort": context["effort"]}))
             self.assertNotIn("request_sha256", entry)
+
+    def test_source_mismatch_refuses_case_before_sending(self):
+        entry = {"method": "control"}
+        case = self.selection["cases"][0]
+        key = self.selection["answers"][case["id"]]
+        with (patch.object(selection_run, "Codex"), patch.object(selection_run, "_verify_native_budget"),
+              patch.object(selection_run, "_verify_preflight"), patch.object(selection_run, "run_turn") as turn,
+              patch.object(selection_run, "instruction_sources_sha256", return_value="c" * 64)):
+            with self.assertRaisesRegex(ValueError, "instruction sources differ"):
+                selection_run._observe(entry, case, key, self.context, self.root / "workspace", self.root / "report.json",
+                                       {}, selection_run.NATIVE_LIMIT, selection_run.TURN_SECONDS)
+            turn.assert_not_called()
+        self.assertEqual(entry["instruction_sources_sha256"], "c" * 64)
+        self.assertNotIn("request_sha256", entry)
 
     def test_missing_notification_keeps_log_usage_without_validating_observation(self):
         entry = {"method": "control"}
@@ -101,10 +117,11 @@ class SelectionRunTests(unittest.TestCase):
         with (patch.object(selection_run, "Codex") as client, patch.object(selection_run, "_verify_native_budget"),
               patch.object(selection_run, "_verify_preflight", return_value=self.context),
               patch.object(selection_run, "verify_mcp_scope"), patch.object(selection_run, "verify_thread_identity"),
+              patch.object(selection_run, "instruction_sources_sha256", return_value=self.context["instruction_sources_sha256"]),
               patch.object(selection_run, "run_turn", return_value=SimpleNamespace(usage=None)),
               patch.object(selection_run, "_response", return_value={"choice": "A"}),
               patch.object(selection_run, "collect_tree", return_value=usage)):
-            client.return_value.__enter__.return_value.thread_start.return_value.id = "synthetic-thread"
+            client.return_value.__enter__.return_value._client.thread_start.return_value.thread.id = "synthetic-thread"
             with self.assertRaisesRegex(ValueError, "notification is missing"):
                 selection_run._observe(entry, case, key, self.context, self.root / "workspace", self.root / "report.json",
                                        {}, selection_run.NATIVE_LIMIT, selection_run.TURN_SECONDS)

@@ -7,10 +7,13 @@ import os
 from pathlib import Path
 import time
 
-from openai_codex import ApprovalMode, Codex, CodexConfig, Sandbox
+from openai_codex import Codex, CodexConfig, Thread
+from openai_codex.generated.v2_all import ThreadStartParams
 
 from meta_research.exploratory import SCHEMA, _write, read_context
 from meta_research.real_case_shadow import METHODS as SHADOW_METHODS, NATIVE_LIMIT
+from meta_research.selection_context import initial_input_sha256, instruction_sources_sha256
+from meta_research.shadow import _hash
 from meta_research.suite_ledger import SuiteLedger, _digest, _read
 from orchestrator.agent_toy import _response
 from orchestrator.candidate_review import _log_path, _verify_log
@@ -26,20 +29,31 @@ INSTRUCTIONS = ("This is a synthetic research-procedure exercise. Use only the s
 CONFIG = RESTRICTED_CONFIG + ("features.shell_tool=false", "features.skill_search=false",
                               "features.memories=false", "features.hooks=false", "project_doc_max_bytes=0")
 CONTEXT_FIELDS = {"model", "effort", "provider", "cli_version"}
+INPUT_FIELDS = {"instruction_sources_sha256", "initial_input_sha256"}
 BUDGET = {"llm_tokens": 60000, "wall_seconds": 180, "max_trials": 2}
 TURN_SECONDS = 60
 
 
-def _bindings(context):
-    if not isinstance(context, dict) or set(context) != CONTEXT_FIELDS or not all(
+def _check_context(context, fields):
+    if not isinstance(context, dict) or set(context) != fields or not all(
             isinstance(value, str) and value for value in context.values()):
-        raise ValueError("a fixed model, effort, provider and CLI version are required")
+        raise ValueError("registered context has missing or invalid fields")
+
+
+def _bindings(context):
+    _check_context(context, CONTEXT_FIELDS | INPUT_FIELDS)
+    if not all(_hash(context[key]) for key in INPUT_FIELDS):
+        raise ValueError("registered initial input requires SHA-256 commitments")
     methods = {name: _digest({"instructions": INSTRUCTIONS, "method": text, "schema": SCHEMA})
                for name, text in METHODS.items()}
-    conditions = {"model": _digest("synthetic decision exercise; no trained model"), "llm": _digest(context),
+    implementation = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+                      for name in ("selection_run.py", "selection_context.py")}
+    conditions = {"model": _digest("synthetic decision exercise; no trained model"),
+                  "llm": _digest({key: context[key] for key in CONTEXT_FIELDS}),
                   "memory": _digest("no research memory supplied"), "skills": _digest("no skills supplied"),
-                  "environment": _digest(CONFIG), "scorer": _digest("exact choice v1"),
-                  "operations": _digest({"implementation": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                  "environment": _digest({"config": CONFIG, **{key: context[key] for key in INPUT_FIELDS}}),
+                  "scorer": _digest("exact choice v1"),
+                  "operations": _digest({"implementation": implementation,
                                          "native_limit": NATIVE_LIMIT, "turn_seconds": TURN_SECONDS})}
     return methods, conditions
 
@@ -63,18 +77,17 @@ def register(ledger, selection, confirmation, context, model_holdout_sha256):
                            model_holdout_sha256, methods, conditions, BUDGET)
 
 
-def _verify_preflight(codex, thread, context):
-    loaded = thread.read().thread
-    observed = {"model": loaded.model, "provider": loaded.model_provider, "cli_version": loaded.cli_version,
-                "effort": loaded.reasoning_effort.value if loaded.reasoning_effort is not None else None}
+def _verify_preflight(codex, started, context):
+    observed = {"model": started.model, "provider": started.model_provider, "cli_version": started.thread.cli_version,
+                "effort": started.reasoning_effort.value if started.reasoning_effort is not None else None}
     server = codex.metadata.serverInfo
     reported_version = (server.version or "").split(maxsplit=1) if server is not None else []
-    if loaded.id != thread.id or observed != context or reported_version[:1] != [context["cli_version"]]:
+    if started.thread.turns or observed != context or reported_version[:1] != [context["cli_version"]]:
         raise ValueError("preflight model context differs from registration")
     return observed
 
 
-def _observe(entry, case, answer_key, context, workspace, output, report, limit, timeout):
+def _observe(entry, case, answer_key, context, workspace, output, report, limit, timeout, *, snapshot=False):
     workspace.mkdir()
     budget_config = (f'features.rollout_budget={{enabled=true,limit_tokens={limit},'
                      f'reminder_at_remaining_tokens=[{limit // 2}],sampling_token_weight=1.0,prefill_token_weight=1.0}}')
@@ -83,11 +96,17 @@ def _observe(entry, case, answer_key, context, workspace, output, report, limit,
     request = f"{INSTRUCTIONS}\n{METHODS[entry['method']]}\nCase data:\n{_json(case['input'])}"
     with Codex(config) as codex:
         _verify_native_budget(codex, workspace, limit)
-        thread = codex.thread_start(cwd=str(workspace), sandbox=Sandbox.read_only, approval_mode=ApprovalMode.deny_all,
-                                    model=context["model"], model_provider=context["provider"],
-                                    config={"model_reasoning_effort": context["effort"]})
+        params = ThreadStartParams(cwd=str(workspace), sandbox="read-only", approval_policy="never",
+                                   model=context["model"], model_provider=context["provider"],
+                                   config={"model_reasoning_effort": context["effort"]})
+        started = codex._client.thread_start(params)
+        thread = Thread(codex._client, started.thread.id)
         entry["thread_id"] = thread.id
-        entry["configured_context"] = _verify_preflight(codex, thread, context)
+        model_context = {key: context[key] for key in CONTEXT_FIELDS}
+        entry["configured_context"] = _verify_preflight(codex, started, model_context)
+        entry["instruction_sources_sha256"] = instruction_sources_sha256(started)
+        if not snapshot and entry["instruction_sources_sha256"] != context["instruction_sources_sha256"]:
+            raise ValueError("instruction sources differ from registration before sending the case")
         verify_mcp_scope(codex, thread)
         entry.update(status="running", request_sha256=_digest({"prompt": request, "schema": SCHEMA}))
         _write(output, report)
@@ -107,13 +126,42 @@ def _observe(entry, case, answer_key, context, workspace, output, report, limit,
         log_hash = _verify_log(log, thread.id, request, answer, usage, sdk_usage=sdk_usage)
         observed = read_context(log, thread.id)
         entry["context"] = observed
-        if observed != {**context, "log_sha256": log_hash}:
+        if observed != {**model_context, "log_sha256": log_hash}:
             raise ValueError("effective model context differs from registration")
         types = sorted({getattr(item.root if hasattr(item, "root") else item, "type", "unknown") for item in result.items})
         entry["item_types"] = types
         if set(types) - {"userMessage", "agentMessage", "reasoning"}:
             raise ValueError("unexpected item in a prompt-only turn")
+        entry["initial_input_sha256"] = initial_input_sha256(log, request, workspace, log_hash)
+        if not snapshot and entry["initial_input_sha256"] != context["initial_input_sha256"]:
+            raise ValueError("recorded initial input differs from registration")
         entry.update(status="observed", success=answer["choice"] == answer_key["choice"])
+
+
+def snapshot_context(context_file, directory):
+    """評価課題を使わない短いSDK試行で、登録する開始条件を保存する。"""
+    context = _read(context_file)
+    _check_context(context, CONTEXT_FIELDS)
+    directory = Path(directory).resolve()
+    directory.mkdir(exist_ok=False)
+    entry = {"method": "control", "status": "starting"}
+    report = {"purpose": "synthetic starting-context snapshot", "usage_complete": False, "observation": entry}
+    output = directory / "report.json"
+    _write(output, report)
+    try:
+        case = {"input": {"question": "For this setup check, return choice A."}}
+        _observe(entry, case, {"choice": "A"}, context, directory / "workspace", output,
+                 report, NATIVE_LIMIT, TURN_SECONDS, snapshot=True)
+        if not entry["success"]:
+            raise ValueError("starting-context snapshot did not answer the setup check")
+        registered = {**context, **{key: entry[key] for key in INPUT_FIELDS}}
+        _write(directory / "context.json", registered)
+    except Exception:
+        entry["status"] = "failed"
+        raise
+    finally:
+        _write(output, report)
+    return registered
 
 
 def run(ledger, study_id, selection, context, directory):
